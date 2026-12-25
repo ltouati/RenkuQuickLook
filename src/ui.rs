@@ -43,7 +43,7 @@ pub struct QuickLookView {
     focus_handle: FocusHandle,
     cancel_flag: Arc<AtomicBool>,
     ipc: TrackerIpcGuard,
-    pending_title: Option<String>,
+    applied_title: String,
     show_markdown_source: bool,
 }
 
@@ -90,7 +90,7 @@ impl QuickLookView {
             focus_handle: cx.focus_handle(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             ipc,
-            pending_title: None,
+            applied_title: String::new(),
             show_markdown_source: false,
         };
         let target = view.siblings.current_path().to_path_buf();
@@ -119,16 +119,26 @@ impl QuickLookView {
             PreviewBody::Pdf { rendered: Some(img), .. } => decoded_to_render_image(img),
             _ => None,
         });
-        if let Some(ref d) = doc {
-            self.pending_title = Some(d.file_name.clone());
-        } else {
-            self.pending_title = Some(
-                path.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "Quick Look".to_string()),
-            );
-        }
         self.document = doc;
+    }
+
+    fn current_window_title(&self) -> String {
+        if let Some(ref d) = self.document {
+            return d.file_name.clone();
+        }
+        self.siblings
+            .current_path()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Quick Look".to_string())
+    }
+
+    fn sync_window_title(&mut self, window: &mut Window) {
+        let title = self.current_window_title();
+        if title != self.applied_title {
+            window.set_window_title(&title);
+            self.applied_title = title;
+        }
     }
 
     fn step_sibling(&mut self, delta: isize) {
@@ -190,15 +200,17 @@ impl QuickLookView {
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
             "space" | "escape" => cx.quit(),
             "up" => {
                 self.step_sibling(-1);
+                self.sync_window_title(window);
                 cx.notify();
             }
             "down" => {
                 self.step_sibling(1);
+                self.sync_window_title(window);
                 cx.notify();
             }
             "left" => {
@@ -1126,9 +1138,7 @@ impl Render for QuickLookView {
             window.focus(&self.focus_handle, cx);
         }
         self.poll_tracker_ipc(cx);
-        if let Some(title) = self.pending_title.take() {
-            window.set_window_title(&title);
-        }
+        self.sync_window_title(window);
         window.request_animation_frame();
 
         let m = self.theme.metrics();
