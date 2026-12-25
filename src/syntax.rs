@@ -51,16 +51,19 @@ pub fn supported_language_count() -> usize {
 fn resolve_syntax(path: &Path, first_line: &str) -> &'static SyntaxReference {
     let ss = syntax_set();
 
-    // 1. RenkuOS / Haiku-specific file type aliases.
+    // 1. RenkuOS / Haiku & assembly file type aliases.
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         let lower = ext.to_ascii_lowercase();
         let alias = match lower.as_str() {
             "rdef" => Some("cpp"),
             "recipe" => Some("sh"),
+            "s" => Some("asm"),
             _ => None,
         };
         if let Some(mapped) = alias
-            && let Some(syn) = ss.find_syntax_by_extension(mapped)
+            && let Some(syn) = ss
+                .find_syntax_by_extension(mapped)
+                .or_else(|| ss.find_syntax_by_token(mapped))
         {
             return syn;
         }
@@ -306,6 +309,71 @@ mod tests {
                     .contains(&expected_substr.to_ascii_lowercase()),
                 "for {name}: expected language containing {expected_substr:?}, got {:?}",
                 doc.language_name
+            );
+        }
+    }
+
+    #[test]
+    fn highlights_all_desktop_code_sample_languages_including_assembly() {
+        let samples = [
+            ("01_rust.rs", "pub fn f() -> u32 { 42 }\n"),
+            ("02_c.c", "#include <stdio.h>\nint main(void) { return 0; }\n"),
+            ("03_cpp.cpp", "namespace r { template<class T> class C {}; }\n"),
+            ("04_zig.zig", "const std = @import(\"std\");\npub fn main() void {}\n"),
+            ("05_go.go", "package main\nfunc main() { println(1) }\n"),
+            ("06_asm.s", ".global f\nf:\n    xorq %rax, %rax # zero\n    ret\n"),
+            ("07_python.py", "def greet(x: str) -> str:\n    return f'hi {x}'\n"),
+            ("08_typescript.ts", "export interface X { readonly id: number; }\n"),
+            ("09_javascript.js", "export class A { constructor(x = 1) { this.x = x; } }\n"),
+            ("10_java.java", "public final class A { int x = 42; }\n"),
+            ("11_csharp.cs", "public record P(string Name, int Id);\n"),
+            ("12_swift.swift", "enum Kind { case image(width: Int) }\n"),
+            ("13_kotlin.kt", "data class Entry(val name: String, val size: Long)\n"),
+            ("14_ruby.rb", "module Renku\n  def hi; puts 'ok'; end\nend\n"),
+            ("15_php.php", "<?php\nfunction f(int $x): int { return $x + 1; }\n"),
+            ("16_lua.lua", "local function add(a, b) return a + b end\n"),
+            ("17_perl.pl", "use strict;\nmy $x = 'renku';\n"),
+            ("18_haskell.hs", "module M where\nf :: Int -> Int\nf x = x + 1\n"),
+            ("19_ocaml.ml", "let rec f x = if x = 0 then 1 else x\n"),
+            ("20_elixir.ex", "defmodule M do\n  def hi(x), do: \"#{x}\"\nend\n"),
+            ("21_scala.scala", "object Main { val x: Int = 42 }\n"),
+            ("22_clojure.clj", "(defn add [a b] (+ a b))\n"),
+            ("23_erlang.erl", "-module(m).\nf(X) when X > 0 -> ok.\n"),
+            ("24_html.html", "<!DOCTYPE html><html><body><h1>Hi</h1></body></html>\n"),
+            ("25_css.css", ":root { --bg: #d8d8d8; }\n.box { display: grid; }\n"),
+            ("26_sql.sql", "SELECT COUNT(*) FROM files WHERE size > 0;\n"),
+            ("27_graphql.graphql", "type File { path: String! size: Int! }\n"),
+            ("28_xml.xml", "<?xml version=\"1.0\"?><pkg name=\"ql\" />\n"),
+            ("30_bash.sh", "#!/usr/bin/env bash\nset -euo pipefail\necho \"$HOME\"\n"),
+            ("31_json.json", "{\"name\": \"Renku\", \"ok\": true, \"n\": 1}\n"),
+            ("32_yaml.yml", "name: CI\non: [push]\n"),
+            ("33_toml.toml", "[package]\nname = \"ql\"\n"),
+            ("34_ini.ini", "[window]\nwidth = 780\n"),
+            ("Dockerfile", "FROM rust:1.86-slim\nRUN cargo build --release\n"),
+            ("Makefile", "all:\n\tcargo test\n"),
+            ("37_cmake.cmake", "cmake_minimum_required(VERSION 3.24)\nproject(QL)\n"),
+            ("38_nix.nix", "{ pkgs }: pkgs.mkShell { name = \"dev\"; }\n"),
+            ("39_patch.diff", "--- a/x.c\n+++ b/x.c\n@@ -1 +1 @@\n-old\n+new\n"),
+            ("40_haiku_resource.rdef", "resource app_signature \"application/x-vnd.Renku\";\n"),
+            ("41_renku_port.recipe", "SUMMARY=\"Quick Look\"\nREVISION=\"1\"\n"),
+            ("42_shebang_script", "#!/usr/bin/env python3\ndef hi(): return 42\n"),
+        ];
+        for (file_name, src) in samples {
+            let doc = highlight_document(Path::new(file_name), src, 50, false);
+            assert_ne!(
+                doc.language_name, "Plain Text",
+                "{file_name} should resolve to a dedicated syntax grammar, not Plain Text"
+            );
+            let colors: HashSet<u32> = doc
+                .lines
+                .iter()
+                .flat_map(|l| l.iter().map(|s| s.fg_rgb))
+                .collect();
+            assert!(
+                colors.len() >= 2,
+                "{file_name} ({}) should highlight with >= 2 colors, got {:?}",
+                doc.language_name,
+                colors
             );
         }
     }

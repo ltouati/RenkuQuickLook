@@ -13,7 +13,7 @@ use crate::format::{format_iec_bytes, format_modified_utc};
 use crate::markdown::{MarkdownBlock, parse_markdown};
 use crate::syntax::{HighlightSpan, highlight_document, is_known_code_file};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -324,14 +324,55 @@ impl PdfProvider {
         f.read_exact(&mut magic).is_ok() && &magic == b"%PDF-"
     }
 
-    fn estimate_page_count(path: &Path) -> usize {
-        let Ok(mut f) = File::open(path) else {
-            return 1;
-        };
-        // Bounded 512 KiB scan for `/Type /Page` markers (excluding `/Pages`).
-        let mut buf = Vec::new();
-        let _ = f.by_ref().take(512 * 1024).read_to_end(&mut buf);
-        let text = String::from_utf8_lossy(&buf);
+    fn scan_pages_count(text: &str) -> Option<usize> {
+        let mut max_count: Option<usize> = None;
+        let mut offset = 0usize;
+        while let Some(rel) = text[offset..].find("/Pages") {
+            let pos = offset + rel;
+            let after = text.as_bytes().get(pos + 6).copied();
+            let valid_boundary = !matches!(after, Some(b) if b.is_ascii_alphanumeric());
+            if valid_boundary {
+                // Constrain scan strictly to the enclosing `<< ... >>` PDF dictionary.
+                let search_back = pos.saturating_sub(512);
+                let mut back_start = search_back;
+                while back_start < pos && !text.is_char_boundary(back_start) {
+                    back_start += 1;
+                }
+                let dict_start = text[back_start..pos]
+                    .rfind("<<")
+                    .map(|r| back_start + r)
+                    .unwrap_or(back_start);
+
+                let search_fwd = (pos + 512).min(text.len());
+                let mut fwd_end = search_fwd;
+                while fwd_end > pos && !text.is_char_boundary(fwd_end) {
+                    fwd_end -= 1;
+                }
+                let dict_end = text[pos..fwd_end]
+                    .find(">>")
+                    .map(|r| pos + r)
+                    .unwrap_or(fwd_end);
+
+                let window = &text[dict_start..dict_end];
+                if let Some(cidx) = window.find("/Count") {
+                    let digits: String = window[cidx + 6..]
+                        .trim_start()
+                        .chars()
+                        .take_while(char::is_ascii_digit)
+                        .collect();
+                    if let Ok(n) = digits.parse::<usize>()
+                        && n > 0
+                    {
+                        max_count = Some(max_count.map_or(n, |cur| cur.max(n)));
+                    }
+                }
+            }
+            offset = pos + 6;
+        }
+        max_count
+    }
+
+    fn count_page_markers(text: &str) -> usize {
         let mut count = 0usize;
         let bytes = text.as_bytes();
         let needle = b"/Type";
@@ -350,7 +391,39 @@ impl PdfProvider {
                 i += 1;
             }
         }
-        count.max(1)
+        count
+    }
+
+    fn estimate_page_count(path: &Path) -> usize {
+        let Ok(mut f) = File::open(path) else {
+            return 1;
+        };
+        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        // Bounded read: first 512 KiB + last 256 KiB (root `/Pages /Count` often lives in tail).
+        const HEAD_CAP: u64 = 512 * 1024;
+        const TAIL_CAP: u64 = 256 * 1024;
+
+        let mut head = Vec::new();
+        let _ = f.by_ref().take(HEAD_CAP).read_to_end(&mut head);
+        let head_text = String::from_utf8_lossy(&head);
+        let mut best_pages = Self::scan_pages_count(&head_text);
+
+        if file_len > HEAD_CAP {
+            let tail_start = file_len.saturating_sub(TAIL_CAP);
+            if f.seek(SeekFrom::Start(tail_start)).is_ok() {
+                let mut tail = Vec::new();
+                let _ = f.by_ref().take(TAIL_CAP).read_to_end(&mut tail);
+                let tail_text = String::from_utf8_lossy(&tail);
+                if let Some(tail_count) = Self::scan_pages_count(&tail_text) {
+                    best_pages = Some(best_pages.map_or(tail_count, |cur| cur.max(tail_count)));
+                }
+            }
+        }
+
+        if let Some(n) = best_pages {
+            return n.max(1);
+        }
+        Self::count_page_markers(&head_text).max(1)
     }
 }
 
@@ -882,6 +955,38 @@ mod tests {
         // Cancellation short-circuits immediately
         cancel.store(true, Ordering::SeqCst);
         assert!(engine.load_preview(&pdf, 0, &cancel).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_page_count_reads_tail_pages_count_beyond_512kib() {
+        let dir = std::env::temp_dir().join("renku_ql_big_pdf_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pdf_path = dir.join("large_multipage.pdf");
+        let mut bytes = Vec::with_capacity(620 * 1024);
+        bytes.extend_from_slice(b"%PDF-1.4\n");
+        for i in 1..=3 {
+            bytes.extend_from_slice(format!("{i} 0 obj << /Type /Page >> endobj\n").as_bytes());
+        }
+        bytes.resize(600 * 1024, b' ');
+        bytes.extend_from_slice(
+            b"\n99 0 obj << /Type /Pages /Count 6 >> endobj\n\
+              100 0 obj << /Type /Pages /Count 14 >> endobj\n%%EOF\n",
+        );
+        std::fs::write(&pdf_path, &bytes).unwrap();
+
+        let engine = QuickLookEngine::default_renku();
+        let cancel = AtomicBool::new(false);
+        let doc = engine.load_preview(&pdf_path, 0, &cancel).expect("pdf preview");
+        match doc.body {
+            PreviewBody::Pdf { total_pages, .. } => {
+                assert_eq!(total_pages, 14, "must read root /Pages /Count 14 from tail");
+            }
+            other => panic!("expected Pdf preview, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

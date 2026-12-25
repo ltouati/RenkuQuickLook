@@ -13,7 +13,10 @@ use gpui::{AppContext, Application, Bounds, TitlebarOptions, WindowBounds, Windo
 use gpui_renku::RenkuPlatform;
 use renku_kit::HaikuTheme;
 use renku_quicklook::i18n::{APP_SIGNATURE, Catalog};
+use renku_quicklook::providers::{PreviewBody, PreviewOptions, QuickLookEngine};
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 
 fn print_help() {
     println!("RenkuQuickLook — Space-bar file previewer for RenkuOS");
@@ -21,8 +24,92 @@ fn print_help() {
     println!("Usage: renku-quicklook [options] <path>");
     println!("  --page <N>               Initial PDF page (1-indexed)");
     println!("  --locale <locale>        Override locale (e.g. fr_FR.UTF-8)");
+    println!("  --inspect                Inspect preview provider output for each given path");
     println!("  --headless-frames <N>    Render N frames headlessly for GPU verification");
     println!("  -h, --help               Show this help message");
+}
+
+fn run_inspect(paths: &[PathBuf]) {
+    let _app = renku_window::App::init("application/x-vnd.RenkuOS-QuickLookInspect").ok();
+    let engine = QuickLookEngine::default_renku();
+    let cancel = AtomicBool::new(false);
+    for path in paths {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        match engine.load_preview_with_options(path, PreviewOptions::default(), &cancel) {
+            None => println!("NONE      | -                | failed to load | {name}"),
+            Some(doc) => {
+                let (kind, detail) = match &doc.body {
+                    PreviewBody::Image { image, original_dims } => {
+                        let (ow, oh) = original_dims.unwrap_or((image.width, image.height));
+                        (
+                            "IMAGE",
+                            format!(
+                                "{}x{} (orig {}x{}, bgra={}B, trans={})",
+                                image.width,
+                                image.height,
+                                ow,
+                                oh,
+                                image.bgra.len(),
+                                image.translator_name
+                            ),
+                        )
+                    }
+                    PreviewBody::Pdf { page, total_pages, rendered, .. } => (
+                        "PDF",
+                        format!(
+                            "page {}/{}, rendered={}",
+                            page + 1,
+                            total_pages,
+                            rendered.is_some()
+                        ),
+                    ),
+                    PreviewBody::Text { language_name, lines, truncated, total_lines } => {
+                        let colors: HashSet<u32> = lines
+                            .iter()
+                            .flat_map(|l| l.iter().map(|s| s.fg_rgb))
+                            .collect();
+                        (
+                            "TEXT",
+                            format!(
+                                "lang={language_name}, lines={}/{total_lines}, colors={}, trunc={truncated}",
+                                lines.len(),
+                                colors.len()
+                            ),
+                        )
+                    }
+                    PreviewBody::Markdown { blocks, source_lines, truncated, total_lines } => (
+                        "MARKDOWN",
+                        format!(
+                            "blocks={}, src_lines={}/{total_lines}, trunc={truncated}",
+                            blocks.len(),
+                            source_lines.len()
+                        ),
+                    ),
+                    PreviewBody::Media { format_label, details } => (
+                        "MEDIA",
+                        format!("fmt={format_label}, details={}", details.len()),
+                    ),
+                    PreviewBody::Folder { item_count, capped, total_bytes, .. } => (
+                        "FOLDER",
+                        format!("items={item_count}, capped={capped}, bytes={total_bytes}"),
+                    ),
+                    PreviewBody::Metadata { details, bfs_attrs } => (
+                        "METADATA",
+                        format!(
+                            "mime={}, details={}, bfs_attrs={}",
+                            doc.mime_type,
+                            details.len(),
+                            bfs_attrs.len()
+                        ),
+                    ),
+                };
+                println!("{kind:<9} | {:<18} | {detail} | {name}", doc.format_label);
+            }
+        }
+    }
 }
 
 fn main() {
@@ -30,7 +117,8 @@ fn main() {
     let mut headless_frames: Option<u32> = None;
     let mut locale_override: Option<String> = None;
     let mut initial_page: usize = 0;
-    let mut target_path: Option<PathBuf> = None;
+    let mut inspect_mode = false;
+    let mut positional_paths: Vec<PathBuf> = Vec::new();
 
     let mut i = 1;
     while i < args.len() {
@@ -38,6 +126,10 @@ fn main() {
             "-h" | "--help" => {
                 print_help();
                 return;
+            }
+            "--inspect" => {
+                inspect_mode = true;
+                i += 1;
             }
             "--headless-frames" if i + 1 < args.len() => {
                 headless_frames = Some(args[i + 1].parse::<u32>().unwrap_or(2));
@@ -52,14 +144,22 @@ fn main() {
                 i += 2;
             }
             other if !other.starts_with('-') => {
-                target_path = Some(PathBuf::from(other));
+                positional_paths.push(PathBuf::from(other));
                 i += 1;
             }
             _ => i += 1,
         }
     }
 
-    let path = target_path.unwrap_or_else(|| PathBuf::from("/boot/home"));
+    if inspect_mode {
+        run_inspect(&positional_paths);
+        return;
+    }
+
+    let path = positional_paths
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| PathBuf::from("/boot/home"));
     let initial_title = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

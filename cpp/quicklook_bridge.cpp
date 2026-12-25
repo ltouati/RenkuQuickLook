@@ -10,6 +10,8 @@
  *    via a BMessageFilter attached to be_app (no second BApplication needed).
  */
 
+#include "color_convert.h"
+
 #include <Application.h>
 #include <Bitmap.h>
 #include <BitmapStream.h>
@@ -183,69 +185,44 @@ renku_ql_decode_image_bgra(const char* path, uint32_t max_dim,
 	if (stream.DetachBitmap(&bitmap) != B_OK || bitmap == nullptr)
 		return -6;
 
-	// Convert non-32-bit color spaces if needed, else read directly.
 	uint32_t srcW = static_cast<uint32_t>(std::max(0, bitmap->Bounds().IntegerWidth() + 1));
 	uint32_t srcH = static_cast<uint32_t>(std::max(0, bitmap->Bounds().IntegerHeight() + 1));
-	if (srcW == 0 || srcH == 0 || bitmap->Bits() == nullptr
-		|| (bitmap->ColorSpace() != B_RGBA32 && bitmap->ColorSpace() != B_RGB32)) {
+	if (srcW == 0 || srcH == 0 || bitmap->Bits() == nullptr) {
 		delete bitmap;
 		return -7;
 	}
 
-	uint32_t dstW = srcW;
-	uint32_t dstH = srcH;
-	if (dstW > max_dim || dstH > max_dim) {
-		double scale = std::min(
-			static_cast<double>(max_dim) / static_cast<double>(srcW),
-			static_cast<double>(max_dim) / static_cast<double>(srcH));
-		dstW = std::max<uint32_t>(1, static_cast<uint32_t>(srcW * scale));
-		dstH = std::max<uint32_t>(1, static_cast<uint32_t>(srcH * scale));
-	}
-
-	uint64_t needed = static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH) * 4ULL;
-	if (needed > static_cast<uint64_t>(out_cap)) {
+	// If translator returned an exotic paletted/1-bit color space (e.g. B_CMAP8),
+	// convert via Haiku's native BBitmap::ImportBits into B_RGBA32.
+	if (renku_ql::bytes_per_pixel(static_cast<uint32_t>(bitmap->ColorSpace())) == 0) {
+		BBitmap* converted = new (std::nothrow) BBitmap(bitmap->Bounds(), B_RGBA32);
+		if (converted == nullptr || converted->InitCheck() != B_OK
+			|| converted->ImportBits(bitmap) != B_OK) {
+			delete converted;
+			delete bitmap;
+			return -7;
+		}
 		delete bitmap;
-		return -8;
+		bitmap = converted;
 	}
 
-	const uint8_t* src = static_cast<const uint8_t*>(bitmap->Bits());
 	int32 srcStride = bitmap->BytesPerRow();
 	int32 bitsLen = bitmap->BitsLength();
-	if (srcStride <= 0 || bitsLen <= 0
-		|| static_cast<uint64_t>(bitsLen)
-			< static_cast<uint64_t>(srcH) * static_cast<uint64_t>(srcStride)) {
+	if (srcStride <= 0 || bitsLen <= 0) {
 		delete bitmap;
 		return -9;
 	}
 
-	const bool opaque = (bitmap->ColorSpace() == B_RGB32);
-	for (uint32_t y = 0; y < dstH; ++y) {
-		uint32_t sy = (dstH == srcH)
-			? y
-			: static_cast<uint32_t>((static_cast<uint64_t>(y) * srcH) / dstH);
-		const uint8_t* srow = src + static_cast<size_t>(sy) * static_cast<size_t>(srcStride);
-		uint8_t* drow = out_bgra + static_cast<size_t>(y) * static_cast<size_t>(dstW) * 4U;
-		if (dstW == srcW && !opaque) {
-			std::memcpy(drow, srow, static_cast<size_t>(dstW) * 4U);
-		} else {
-			for (uint32_t x = 0; x < dstW; ++x) {
-				uint32_t sx = (dstW == srcW)
-					? x
-					: static_cast<uint32_t>((static_cast<uint64_t>(x) * srcW) / dstW);
-				const uint8_t* sp = srow + static_cast<size_t>(sx) * 4U;
-				uint8_t* dp = drow + static_cast<size_t>(x) * 4U;
-				dp[0] = sp[0];
-				dp[1] = sp[1];
-				dp[2] = sp[2];
-				dp[3] = opaque ? 255 : sp[3];
-			}
-		}
-	}
+	int32_t rc = renku_ql::convert_bitmap_to_bgra(
+		static_cast<uint32_t>(bitmap->ColorSpace()),
+		static_cast<const uint8_t*>(bitmap->Bits()),
+		static_cast<uint32_t>(srcStride),
+		static_cast<size_t>(bitsLen),
+		srcW, srcH, max_dim, out_bgra, static_cast<size_t>(out_cap),
+		out_w, out_h);
 
-	*out_w = dstW;
-	*out_h = dstH;
 	delete bitmap;
-	return 0;
+	return rc;
 }
 
 int32_t
