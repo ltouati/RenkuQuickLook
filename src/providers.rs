@@ -343,6 +343,8 @@ impl QuickLookProvider for ImageProvider {
             {
                 let dims = (native.width, native.height);
                 (native, Some(dims))
+            } else if cancel.load(Ordering::Acquire) {
+                return None;
             } else if Self::is_heic_candidate(meta) {
                 let (heic_img, dims) = Self::decode_heic_fallback(path, meta)?;
                 (heic_img, Some(dims))
@@ -350,6 +352,9 @@ impl QuickLookProvider for ImageProvider {
                 let (fallback, dims) = Self::decode_rust_fallback(path, meta)?;
                 (fallback, Some(dims))
             };
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
         let fmt = if decoded.translator_name.is_empty() {
             meta.ext.to_ascii_uppercase()
         } else {
@@ -541,6 +546,9 @@ impl QuickLookProvider for PdfProvider {
                     )
                 }
                 outcome => {
+                    if cancel.load(Ordering::Acquire) {
+                        return None;
+                    }
                     encrypted = matches!(outcome, PdfRenderOutcome::Encrypted);
                     let total_pages = Self::estimate_page_count(path);
                     let clamped = opts.page.min(total_pages.saturating_sub(1));
@@ -564,6 +572,9 @@ impl QuickLookProvider for PdfProvider {
                 }
             };
 
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
         if encrypted {
             summary_lines.insert(0, "Password-protected PDF".to_string());
         }
@@ -674,6 +685,9 @@ impl QuickLookProvider for MediaProvider {
         } else {
             meta.ext.to_ascii_uppercase()
         };
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
         let cover_art = if kind == MediaKind::Audio {
             extract_embedded_cover_art(path)
         } else {

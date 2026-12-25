@@ -7,6 +7,7 @@
 pub mod bridge;
 pub mod format;
 pub mod i18n;
+pub mod loader;
 pub mod markdown;
 pub mod media;
 pub mod pdf;

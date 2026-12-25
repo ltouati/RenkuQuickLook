@@ -1,0 +1,335 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Single-worker coalescing background preview loader with generation tracking,
+//! immediate cancellation, and smooth indeterminate loading-bar kinematics.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+/// Grace delay before displaying the loading animation so fast (< 60 ms)
+/// decodes flip directly to the preview without a 1-frame spinner flash.
+pub const LOADING_REVEAL_DELAY: Duration = Duration::from_millis(60);
+
+#[derive(Debug)]
+pub struct LoadOutput<Res> {
+    pub generation: u64,
+    pub payload: Res,
+}
+
+struct PendingJob<Req> {
+    generation: u64,
+    request: Req,
+    cancel: Arc<AtomicBool>,
+}
+
+struct WorkerSlot<Req> {
+    pending: Option<PendingJob<Req>>,
+    active_cancel: Option<Arc<AtomicBool>>,
+    stop: bool,
+}
+
+/// Runs preview decoding on a dedicated background worker thread so the GPUI
+/// UI thread never blocks during slow image, PDF, RAW, HEIC, or media decodes.
+///
+/// Burst submissions (e.g. holding `Down` through a folder) coalesce cleanly:
+/// any active decode is signalled via its `AtomicBool` cancel flag, and any
+/// queued-but-unstarted request is replaced with the newest submission.
+pub struct AsyncLoader<Req, Res> {
+    state: Arc<(Mutex<WorkerSlot<Req>>, Condvar)>,
+    generation: u64,
+    _marker: std::marker::PhantomData<Res>,
+}
+
+impl<Req: Send + 'static, Res: Send + 'static> AsyncLoader<Req, Res> {
+    pub fn new<F>(worker_fn: F) -> (Self, async_channel::Receiver<LoadOutput<Res>>)
+    where
+        F: Fn(Req, &AtomicBool) -> Res + Send + 'static,
+    {
+        let (tx, rx) = async_channel::unbounded();
+        let state = Arc::new((
+            Mutex::new(WorkerSlot {
+                pending: None,
+                active_cancel: None,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+
+        let _ = std::thread::Builder::new()
+            .name("ql-decode-worker".into())
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let mut slot = worker_state.0.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if slot.stop {
+                                return;
+                            }
+                            if let Some(job) = slot.pending.take() {
+                                slot.active_cancel = Some(Arc::clone(&job.cancel));
+                                break job;
+                            }
+                            slot = worker_state.1.wait(slot).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+
+                    if job.cancel.load(Ordering::Acquire) {
+                        continue;
+                    }
+
+                    let payload = worker_fn(job.request, &job.cancel);
+                    let cancelled = job.cancel.load(Ordering::Acquire);
+                    {
+                        let mut slot = worker_state.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot
+                            .active_cancel
+                            .as_ref()
+                            .is_some_and(|c| Arc::ptr_eq(c, &job.cancel))
+                        {
+                            slot.active_cancel = None;
+                        }
+                    }
+
+                    if !cancelled {
+                        let _ = tx.send_blocking(LoadOutput {
+                            generation: job.generation,
+                            payload,
+                        });
+                    }
+                }
+            });
+
+        (
+            Self {
+                state,
+                generation: 0,
+                _marker: std::marker::PhantomData,
+            },
+            rx,
+        )
+    }
+
+    pub fn submit(&mut self, request: Req) -> u64 {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        let req_gen = self.generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut slot = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot.active_cancel.as_ref() {
+            active.store(true, Ordering::Release);
+        }
+        if let Some(old_pending) = slot.pending.take() {
+            old_pending.cancel.store(true, Ordering::Release);
+        }
+        slot.pending = Some(PendingJob {
+            generation: req_gen,
+            request,
+            cancel,
+        });
+        self.state.1.notify_one();
+        req_gen
+    }
+
+    pub fn active_generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn cancel_current(&mut self) {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        let mut slot = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot.active_cancel.as_ref() {
+            active.store(true, Ordering::Release);
+        }
+        if let Some(old_pending) = slot.pending.take() {
+            old_pending.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl<Req, Res> Drop for AsyncLoader<Req, Res> {
+    fn drop(&mut self) {
+        let mut slot = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+        slot.stop = true;
+        if let Some(active) = slot.active_cancel.as_ref() {
+            active.store(true, Ordering::Release);
+        }
+        if let Some(old_pending) = slot.pending.take() {
+            old_pending.cancel.store(true, Ordering::Release);
+        }
+        self.state.1.notify_all();
+    }
+}
+
+/// Computes the horizontal pixel offset of an indeterminate sliding indicator
+/// inside a track of width `track_width`, gliding back and forth with smooth
+/// sinusoidal ease-in-out motion.
+pub fn indeterminate_bar_offset(elapsed_secs: f32, track_width: f32, bar_width: f32) -> f32 {
+    if !elapsed_secs.is_finite()
+        || !track_width.is_finite()
+        || !bar_width.is_finite()
+        || elapsed_secs <= 0.0
+        || track_width <= 0.0
+        || bar_width >= track_width
+    {
+        return 0.0;
+    }
+    let travel = track_width - bar_width.max(0.0);
+    // 1.4 rad/s * PI ≈ 1.43 s per full left-right-left cycle: calm, fluid desktop cadence.
+    let phase = 0.5 - 0.5 * (elapsed_secs * std::f32::consts::PI * 1.4).cos();
+    (phase * travel).clamp(0.0, travel)
+}
+
+/// Returns whether a load that has been running for `elapsed` should reveal
+/// the loading animation in the viewport.
+///
+/// On initial launch (`has_existing_document == false`) the loading stage shows
+/// immediately so Frame 1 never renders a blank empty viewport; when switching
+/// away from an already-displayed preview (`has_existing_document == true`),
+/// we wait `LOADING_REVEAL_DELAY` (60 ms) so fast files never flash a spinner.
+pub fn should_reveal_loading_indicator(elapsed: Duration, has_existing_document: bool) -> bool {
+    !has_existing_document || elapsed >= LOADING_REVEAL_DELAY
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier, Mutex};
+
+    #[test]
+    fn delivers_decoded_result_on_worker_thread_with_matching_generation() {
+        let caller_tid = std::thread::current().id();
+        let (mut loader, rx) = AsyncLoader::new(move |val: u32, _cancel| {
+            let worker_tid = std::thread::current().id();
+            assert_ne!(worker_tid, caller_tid, "decode must run off the caller thread");
+            val * 2
+        });
+
+        let req_gen = loader.submit(21);
+        assert_eq!(req_gen, 1);
+        assert_eq!(loader.active_generation(), 1);
+
+        let out = rx.recv_blocking().expect("worker must send LoadOutput");
+        assert_eq!(out.generation, req_gen);
+        assert_eq!(out.payload, 42);
+    }
+
+    #[test]
+    fn coalesces_burst_requests_and_cancels_in_flight_job() {
+        let entered_first = Arc::new(Barrier::new(2));
+        let entered_clone = Arc::clone(&entered_first);
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let saw_cancel_clone = Arc::clone(&saw_cancel);
+        let started = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let started_clone = Arc::clone(&started);
+
+        let (mut loader, rx) = AsyncLoader::new(move |id: u32, cancel| {
+            started_clone.lock().unwrap().push(id);
+            if id == 1 {
+                entered_clone.wait();
+                // Wait until cancelled by a newer submission (bounded timeout for test safety).
+                for _ in 0..200 {
+                    if cancel.load(Ordering::Acquire) {
+                        saw_cancel_clone.store(true, Ordering::Release);
+                        return 0;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            id * 10
+        });
+
+        let g1 = loader.submit(1);
+        entered_first.wait();
+
+        // While job 1 is running, burst jobs 2, 3, 4; only job 4 should run next.
+        let _g2 = loader.submit(2);
+        let _g3 = loader.submit(3);
+        let g4 = loader.submit(4);
+        assert!(g4 > g1);
+        assert_eq!(loader.active_generation(), g4);
+
+        // Drain until we receive g4 (cancelled job 1 must NOT produce a result).
+        let out = rx.recv_blocking().expect("must receive final coalesced result");
+        assert!(saw_cancel.load(Ordering::Acquire), "in-flight job must observe cancel");
+        assert_eq!(out.generation, g4, "cancelled job must be suppressed");
+        assert_eq!(out.payload, 40);
+
+        let ran = started.lock().unwrap().clone();
+        assert_eq!(ran, vec![1, 4], "intermediate queued requests must coalesce");
+    }
+
+    #[test]
+    fn cancel_current_cancels_active_job_and_drop_shuts_down_cleanly() {
+        let entered = Arc::new(Barrier::new(2));
+        let entered_clone = Arc::clone(&entered);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_clone = Arc::clone(&cancelled);
+
+        let (mut loader, rx) = AsyncLoader::new(move |_: (), cancel| {
+            entered_clone.wait();
+            for _ in 0..200 {
+                if cancel.load(Ordering::Acquire) {
+                    cancelled_clone.store(true, Ordering::Release);
+                    return 99u32;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            1u32
+        });
+
+        loader.submit(());
+        entered.wait();
+        loader.cancel_current();
+        drop(loader);
+
+        // Channel closes once worker thread exits after seeing stop + cancel.
+        assert!(rx.recv_blocking().is_err(), "cancelled result must not be emitted");
+        assert!(cancelled.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn indeterminate_bar_offset_oscillates_smoothly_within_bounds() {
+        let track = 220.0;
+        let bar = 72.0;
+        let travel = track - bar;
+
+        let at_0 = indeterminate_bar_offset(0.0, track, bar);
+        assert!(at_0.abs() < 1e-3, "starts at left edge, got {at_0}");
+
+        // Sample across 3 seconds; must stay strictly in [0, travel] and traverse both ends.
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        for step in 0..300 {
+            let t = step as f32 * 0.01;
+            let x = indeterminate_bar_offset(t, track, bar);
+            assert!(
+                (0.0..=travel + 1e-4).contains(&x),
+                "offset {x} out of [0, {travel}] at t={t}"
+            );
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+        }
+        assert!(min_x < 1.0 && max_x > travel - 1.0, "must sweep full track");
+
+        // Degenerate inputs never produce NaN or negative offsets.
+        assert_eq!(indeterminate_bar_offset(f32::NAN, track, bar), 0.0);
+        assert_eq!(indeterminate_bar_offset(-5.0, track, bar), 0.0);
+        assert_eq!(indeterminate_bar_offset(0.5, 50.0, 80.0), 0.0);
+        assert_eq!(indeterminate_bar_offset(0.5, 0.0, 20.0), 0.0);
+    }
+
+    #[test]
+    fn reveal_delay_prevents_flash_on_fast_loads_and_shows_on_slow_loads() {
+        // Switching away from an existing preview waits 60 ms to avoid flicker.
+        assert!(!should_reveal_loading_indicator(Duration::from_millis(0), true));
+        assert!(!should_reveal_loading_indicator(Duration::from_millis(30), true));
+        assert!(!should_reveal_loading_indicator(Duration::from_millis(59), true));
+        assert!(should_reveal_loading_indicator(Duration::from_millis(60), true));
+        assert!(should_reveal_loading_indicator(Duration::from_millis(500), true));
+
+        // Initial launch (no prior preview) shows the loading stage immediately.
+        assert!(should_reveal_loading_indicator(Duration::from_millis(0), false));
+    }
+}

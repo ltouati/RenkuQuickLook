@@ -12,7 +12,7 @@ use crate::media_ui::{
 use gpui::{
     Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, RenderImage, ScrollDelta,
-    ScrollEvent, Styled, Window, div, img, px, rgb,
+    ScrollEvent, Styled, Window, div, img, px, rgb, rgba,
 };
 use image::{Frame, RgbaImage};
 use renku_kit::{
@@ -24,8 +24,11 @@ use renku_quicklook::bridge::{
     DecodedImage, TrackerIpcEvent, TrackerIpcGuard, TrackerSelectionEchoFilter, select_in_tracker,
     wait_for_tracker_ipc,
 };
-use renku_quicklook::format::{SiblingList, step_zoom};
+use renku_quicklook::format::{SiblingList, format_iec_bytes, step_zoom};
 use renku_quicklook::i18n::Catalog;
+use renku_quicklook::loader::{
+    AsyncLoader, LOADING_REVEAL_DELAY, indeterminate_bar_offset, should_reveal_loading_indicator,
+};
 use renku_quicklook::markdown::{InlineRun, InlineStyle, MarkdownBlock};
 use renku_quicklook::media::{
     MediaControlsState, MediaKind, MediaSession, SKIP_INTERVAL_US, scrub_fraction,
@@ -38,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 /// Maximum GPU-resident `RenderImage` handles retained across page/file switches.
 /// Kept <= 3 so it fits cleanly inside `RenkuAtlas`'s 4 polychrome pages with
@@ -111,14 +114,199 @@ impl<V: Clone> BoundedImageCache<V> {
     }
 }
 
-/// Only request continuous 60 Hz animation frames during live audio/video playback;
-/// static previews (PDF, image, text, markdown, folder, metadata) render purely on demand.
-fn should_request_animation_frame(is_media: bool, is_playing: bool) -> bool {
-    is_media && is_playing
+/// Request continuous VSync animation frames only while actively playing
+/// audio/video or displaying the loading indicator; static previews render
+/// purely on demand at 0% idle CPU.
+fn should_request_animation_frame(is_media: bool, is_playing: bool, show_loading: bool) -> bool {
+    (is_media && is_playing) || show_loading
+}
+
+struct PreviewLoadRequest {
+    path: PathBuf,
+    opts: PreviewOptions,
+    prev_volume: f32,
+    prev_muted: bool,
+}
+
+struct PreviewLoadPayload {
+    path: PathBuf,
+    page: usize,
+    document: Option<PreviewDocument>,
+    predecoded_image: Option<Arc<RenderImage>>,
+    media_session: Option<MediaSession>,
+    media_controls: Option<MediaControlsState>,
+    media_video_frame: Option<(Arc<RenderImage>, u32, u32)>,
+    media_cover_art: Option<Arc<RenderImage>>,
+}
+
+struct LoadingState {
+    generation: u64,
+    path: PathBuf,
+    page: usize,
+    size_label: Option<String>,
+    started_at: Instant,
+    reveal_indicator: bool,
+}
+
+impl LoadingState {
+    fn is_indicator_visible(&self, has_existing_doc: bool) -> bool {
+        self.reveal_indicator
+            || should_reveal_loading_indicator(self.started_at.elapsed(), has_existing_doc)
+    }
+
+    fn file_name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+}
+
+/// Runs the full preview decode (file inspection, image/HEIC/RAW/PDF rasterization,
+/// BGRA `RenderImage` conversion, and Media Kit session open) on the caller thread
+/// (background worker in interactive mode, or main thread in headless verification).
+fn execute_preview_load(
+    engine: &QuickLookEngine,
+    req: PreviewLoadRequest,
+    cancel: &AtomicBool,
+) -> PreviewLoadPayload {
+    let mut doc = engine.load_preview_with_options(&req.path, req.opts, cancel);
+    if cancel.load(Ordering::Acquire) {
+        return PreviewLoadPayload {
+            path: req.path,
+            page: req.opts.page,
+            document: None,
+            predecoded_image: None,
+            media_session: None,
+            media_controls: None,
+            media_video_frame: None,
+            media_cover_art: None,
+        };
+    }
+
+    let predecoded_image = doc.as_ref().and_then(|d| {
+        let decoded: &DecodedImage = match &d.body {
+            PreviewBody::Image { image, .. } => image.as_ref(),
+            PreviewBody::Pdf {
+                rendered: Some(img),
+                ..
+            } => img.as_ref(),
+            _ => return None,
+        };
+        decoded_to_render_image(decoded)
+    });
+
+    if cancel.load(Ordering::Acquire) {
+        return PreviewLoadPayload {
+            path: req.path,
+            page: req.opts.page,
+            document: None,
+            predecoded_image: None,
+            media_session: None,
+            media_controls: None,
+            media_video_frame: None,
+            media_cover_art: None,
+        };
+    }
+
+    let mut media_session = None;
+    let mut media_controls = None;
+    let mut media_video_frame = None;
+    let mut media_cover_art = None;
+
+    if let Some(PreviewDocument {
+        body:
+            PreviewBody::Media {
+                kind,
+                duration_us,
+                codec_summary,
+                title,
+                artist,
+                cover_art,
+                ..
+            },
+        kind_key,
+        ..
+    }) = doc.as_mut()
+    {
+        let mut controls = MediaControlsState::new(*duration_us);
+        controls.volume = req.prev_volume;
+        controls.muted = req.prev_muted;
+
+        if !cancel.load(Ordering::Acquire)
+            && let Some(mut session) = MediaSession::open(&req.path)
+        {
+            if cancel.load(Ordering::Acquire) {
+                drop(session);
+                return PreviewLoadPayload {
+                    path: req.path,
+                    page: req.opts.page,
+                    document: None,
+                    predecoded_image: None,
+                    media_session: None,
+                    media_controls: None,
+                    media_video_frame: None,
+                    media_cover_art: None,
+                };
+            }
+            let fallback_is_video = *kind == MediaKind::Video;
+            *kind = session.info.kind(fallback_is_video);
+            *kind_key = match *kind {
+                MediaKind::Video => "Video",
+                MediaKind::Audio => "Audio",
+            };
+            if session.info.duration_us > 0 {
+                *duration_us = session.info.duration_us;
+                controls.duration_us = session.info.duration_us;
+            }
+            if !session.info.codec_summary.is_empty() {
+                *codec_summary = session.info.codec_summary.clone();
+            }
+            if session.info.title.is_some() {
+                *title = session.info.title.clone();
+            }
+            if session.info.artist.is_some() {
+                *artist = session.info.artist.clone();
+            }
+            if cover_art.is_none()
+                && *kind == MediaKind::Audio
+                && let Some(native_art) = session.copy_embedded_artwork()
+            {
+                *cover_art = Some(native_art);
+            }
+            if let Some(frame0) = session.take_new_video_frame()
+                && let Some(handle) = decoded_to_render_image(&frame0)
+            {
+                media_video_frame = Some((handle, frame0.width, frame0.height));
+            }
+            session.set_volume(controls.effective_volume());
+            session.set_rate(controls.speed_rate());
+            media_session = Some(session);
+        }
+
+        if let Some(art) = cover_art.as_ref() {
+            media_cover_art = decoded_to_render_image(art);
+        }
+        media_controls = Some(controls);
+    }
+
+    PreviewLoadPayload {
+        path: req.path,
+        page: req.opts.page,
+        document: doc,
+        predecoded_image,
+        media_session,
+        media_controls,
+        media_video_frame,
+        media_cover_art,
+    }
 }
 
 pub struct QuickLookView {
-    engine: QuickLookEngine,
+    engine: Arc<QuickLookEngine>,
+    loader: AsyncLoader<PreviewLoadRequest, PreviewLoadPayload>,
+    async_loading: bool,
+    loading: Option<LoadingState>,
     catalog: Catalog,
     theme: HaikuTheme,
     icons: IconCache,
@@ -132,7 +320,6 @@ pub struct QuickLookView {
     scrollbar: ScrollBarState,
     last_track_travel: f32,
     focus_handle: FocusHandle,
-    cancel_flag: Arc<AtomicBool>,
     ipc_stop: Arc<AtomicBool>,
     ipc: TrackerIpcGuard,
     echo_filter: TrackerSelectionEchoFilter,
@@ -167,14 +354,39 @@ impl QuickLookView {
                 )
             {
                 let cur = this.siblings.current_path().to_path_buf();
-                this.load_path(&cur, this.pdf_page);
+                this.start_load(&cur, this.pdf_page, cx);
             }
             cx.notify();
         })
         .detach();
 
         let siblings = SiblingList::from_path(&initial_path);
-        let engine = QuickLookEngine::default_renku();
+        let engine = Arc::new(QuickLookEngine::default_renku());
+        let worker_engine = Arc::clone(&engine);
+        let (loader, load_rx) =
+            AsyncLoader::new(move |req: PreviewLoadRequest, cancel: &AtomicBool| {
+                execute_preview_load(&worker_engine, req, cancel)
+            });
+
+        // Receive completed background decodes on the GPUI foreground task and flip
+        // seamlessly from the loading animation back to the decoded preview.
+        cx.spawn(async move |this, cx| {
+            while let Ok(output) = load_rx.recv().await {
+                let alive = this
+                    .update(cx, |view, cx| {
+                        if view.loader.active_generation() == output.generation {
+                            view.apply_load_payload(output.payload);
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         let ipc_stop = Arc::new(AtomicBool::new(false));
         let ipc = TrackerIpcGuard::install();
 
@@ -213,6 +425,9 @@ impl QuickLookView {
 
         let mut view = Self {
             engine,
+            loader,
+            async_loading: auto_play_media,
+            loading: None,
             catalog,
             theme,
             icons: IconCache::new(),
@@ -226,7 +441,6 @@ impl QuickLookView {
             scrollbar: ScrollBarState::new(),
             last_track_travel: 240.0,
             focus_handle: cx.focus_handle(),
-            cancel_flag: Arc::new(AtomicBool::new(false)),
             ipc_stop,
             ipc,
             echo_filter: TrackerSelectionEchoFilter::default(),
@@ -241,14 +455,67 @@ impl QuickLookView {
             media_volume_bounds: (640.0, 108.0),
         };
         let target = view.siblings.current_path().to_path_buf();
-        view.load_path(&target, initial_page);
+        view.start_load(&target, initial_page, cx);
         view
     }
 
-    fn load_path(&mut self, path: &Path, page: usize) {
-        // Cancel any in-flight load and stop any active audio/video session before swapping.
-        self.cancel_flag.store(true, Ordering::SeqCst);
-        self.cancel_flag = Arc::new(AtomicBool::new(false));
+    fn start_load(&mut self, path: &Path, page: usize, cx: &mut Context<Self>) {
+        // Stop any active audio/video session immediately so sound ceases before
+        // the next file finishes decoding.
+        self.media_session = None;
+        self.pdf_page = page;
+        self.scrollbar.offset = 0;
+        self.show_markdown_source = false;
+
+        let req = PreviewLoadRequest {
+            path: path.to_path_buf(),
+            opts: PreviewOptions {
+                page,
+                dark_mode: self.theme.is_dark(),
+            },
+            prev_volume: self.media_controls.volume,
+            prev_muted: self.media_controls.muted,
+        };
+
+        if !self.async_loading {
+            let cancel = AtomicBool::new(false);
+            let payload = execute_preview_load(&self.engine, req, &cancel);
+            self.apply_load_payload(payload);
+            return;
+        }
+
+        let req_gen = self.loader.submit(req);
+        let size_label = std::fs::metadata(path)
+            .ok()
+            .filter(|m| !m.is_dir())
+            .map(|m| format_iec_bytes(m.len()));
+        self.loading = Some(LoadingState {
+            generation: req_gen,
+            path: path.to_path_buf(),
+            page,
+            size_label,
+            started_at: Instant::now(),
+            reveal_indicator: self.document.is_none(),
+        });
+
+        // Reveal the animated loading stage once decoding exceeds the 60 ms
+        // anti-flicker grace delay so fast files never flash a spinner.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LOADING_REVEAL_DELAY).await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(ref mut loading) = view.loading
+                    && loading.generation == req_gen
+                {
+                    loading.reveal_indicator = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn apply_load_payload(&mut self, payload: PreviewLoadPayload) {
+        self.loading = None;
         self.media_session = None;
         if let Some((old_frame, _, _)) = self.media_video_frame.take() {
             self.stale_images.push(old_frame);
@@ -256,18 +523,8 @@ impl QuickLookView {
         if let Some(old_art) = self.media_cover_art.take() {
             self.stale_images.push(old_art);
         }
-        self.pdf_page = page;
-        self.scrollbar.offset = 0;
-        self.show_markdown_source = false;
 
-        let mut doc = self.engine.load_preview_with_options(
-            path,
-            PreviewOptions {
-                page,
-                dark_mode: self.theme.is_dark(),
-            },
-            &self.cancel_flag,
-        );
+        let doc = payload.document;
         self.rendered_image = doc.as_ref().and_then(|d| {
             let (decoded, cache_page): (&DecodedImage, usize) = match &d.body {
                 PreviewBody::Image { image, .. } => (image.as_ref(), 0),
@@ -282,80 +539,37 @@ impl QuickLookView {
             if let Some(cached) = self.image_cache.get(&key) {
                 return Some(cached);
             }
-            let handle = decoded_to_render_image(decoded)?;
+            let handle = payload
+                .predecoded_image
+                .clone()
+                .or_else(|| decoded_to_render_image(decoded))?;
             if let Some(evicted) = self.image_cache.insert(key, Arc::clone(&handle)) {
                 self.stale_images.push(evicted);
             }
             Some(handle)
         });
 
-        // Open native Haiku Media Kit session for Audio/Video previews (auto-playing live).
-        if let Some(PreviewDocument {
-            body:
-                PreviewBody::Media {
-                    kind,
-                    duration_us,
-                    codec_summary,
-                    title,
-                    artist,
-                    cover_art,
-                    ..
-                },
-            kind_key,
-            ..
-        }) = doc.as_mut()
+        if let Some(ref d) = doc
+            && let PreviewBody::Pdf { page, .. } = &d.body
         {
-            let prev_vol = self.media_controls.volume;
-            let prev_muted = self.media_controls.muted;
-            let mut controls = MediaControlsState::new(*duration_us);
-            controls.volume = prev_vol;
-            controls.muted = prev_muted;
+            self.pdf_page = *page;
+        } else {
+            self.pdf_page = payload.page;
+        }
 
-            if let Some(mut session) = MediaSession::open(path) {
-                let fallback_is_video = *kind == MediaKind::Video;
-                *kind = session.info.kind(fallback_is_video);
-                *kind_key = match *kind {
-                    MediaKind::Video => "Video",
-                    MediaKind::Audio => "Audio",
-                };
-                if session.info.duration_us > 0 {
-                    *duration_us = session.info.duration_us;
-                    controls.duration_us = session.info.duration_us;
-                }
-                if !session.info.codec_summary.is_empty() {
-                    *codec_summary = session.info.codec_summary.clone();
-                }
-                if session.info.title.is_some() {
-                    *title = session.info.title.clone();
-                }
-                if session.info.artist.is_some() {
-                    *artist = session.info.artist.clone();
-                }
-                if cover_art.is_none()
-                    && *kind == MediaKind::Audio
-                    && let Some(native_art) = session.copy_embedded_artwork()
-                {
-                    *cover_art = Some(native_art);
-                }
-                if let Some(frame0) = session.take_new_video_frame()
-                    && let Some(handle) = decoded_to_render_image(&frame0)
-                {
-                    self.media_video_frame = Some((handle, frame0.width, frame0.height));
-                }
-                session.set_volume(controls.effective_volume());
-                session.set_rate(controls.speed_rate());
+        if let Some(mut controls) = payload.media_controls {
+            if let Some(session) = payload.media_session {
                 if self.auto_play_media {
                     session.set_playing(true);
                     controls.playing = true;
                 }
                 self.media_session = Some(session);
             }
-
-            if let Some(art) = cover_art.as_ref() {
-                self.media_cover_art = decoded_to_render_image(art);
-            }
+            self.media_video_frame = payload.media_video_frame;
+            self.media_cover_art = payload.media_cover_art;
             self.media_controls = controls;
         }
+        let _ = payload.path;
         self.document = doc.map(Arc::new);
     }
 
@@ -436,6 +650,9 @@ impl QuickLookView {
     }
 
     fn current_window_title(&self) -> String {
+        if let Some(ref loading) = self.loading {
+            return loading.file_name();
+        }
         if let Some(ref d) = self.document {
             return d.file_name.clone();
         }
@@ -454,45 +671,47 @@ impl QuickLookView {
         }
     }
 
-    fn step_sibling(&mut self, delta: isize) {
+    fn step_sibling(&mut self, delta: isize, cx: &mut Context<Self>) {
         let next = self.siblings.step(delta).to_path_buf();
         self.zoom_percent = 100;
-        self.load_path(&next, 0);
+        self.start_load(&next, 0, cx);
         self.echo_filter.record(&next);
         let _ = select_in_tracker(&next);
     }
 
-    fn step_pdf_page(&mut self, delta: isize) {
+    fn step_pdf_page(&mut self, delta: isize, cx: &mut Context<Self>) {
         let Some(doc) = self.document.as_deref() else {
             return;
         };
-        let PreviewBody::Pdf { page, total_pages, .. } = &doc.body else {
+        let PreviewBody::Pdf { total_pages, .. } = &doc.body else {
             return;
         };
         if *total_pages <= 1 {
             return;
         }
-        let next = (*page as isize + delta).clamp(0, (*total_pages - 1) as isize) as usize;
-        if next != *page {
+        // Step from `self.pdf_page` rather than the previously rendered page so
+        // rapid Left/Right presses skip intermediate pages while decoding.
+        let next = (self.pdf_page as isize + delta).clamp(0, (*total_pages - 1) as isize) as usize;
+        if next != self.pdf_page {
             let cur = self.siblings.current_path().to_path_buf();
-            self.load_path(&cur, next);
+            self.start_load(&cur, next, cx);
         }
     }
 
-    fn jump_pdf_page(&mut self, target_page: usize) {
+    fn jump_pdf_page(&mut self, target_page: usize, cx: &mut Context<Self>) {
         let Some(doc) = self.document.as_deref() else {
             return;
         };
-        let PreviewBody::Pdf { page, total_pages, .. } = &doc.body else {
+        let PreviewBody::Pdf { total_pages, .. } = &doc.body else {
             return;
         };
         if *total_pages <= 1 {
             return;
         }
         let next = target_page.min(total_pages - 1);
-        if next != *page {
+        if next != self.pdf_page {
             let cur = self.siblings.current_path().to_path_buf();
-            self.load_path(&cur, next);
+            self.start_load(&cur, next, cx);
         }
     }
 
@@ -504,13 +723,17 @@ impl QuickLookView {
     }
 
     fn quit_cleanly(&mut self, cx: &mut Context<Self>) {
+        self.loader.cancel_current();
+        self.loading = None;
         self.media_session = None;
         renku_quicklook::media::shutdown_all_media();
         cx.quit();
     }
 
     fn open_current(&mut self, cx: &mut Context<Self>) {
-        // Stop inline media playback immediately before handing off to external player.
+        // Cancel pending decode and stop inline media playback before handing off.
+        self.loader.cancel_current();
+        self.loading = None;
         self.media_session = None;
         renku_quicklook::media::shutdown_all_media();
         let path = self.siblings.current_path();
@@ -532,7 +755,7 @@ impl QuickLookView {
                     }
                     self.siblings = SiblingList::from_path(&p);
                     self.zoom_percent = 100;
-                    self.load_path(&p, 0);
+                    self.start_load(&p, 0, cx);
                     cx.notify();
                 }
                 TrackerIpcEvent::UpdateSelection(p) => {
@@ -542,7 +765,7 @@ impl QuickLookView {
                     if p != self.siblings.current_path() {
                         self.siblings = SiblingList::from_path(&p);
                         self.zoom_percent = 100;
-                        self.load_path(&p, 0);
+                        self.start_load(&p, 0, cx);
                         cx.notify();
                     }
                 }
@@ -554,12 +777,12 @@ impl QuickLookView {
         match event.keystroke.key.as_str() {
             "space" | "escape" => self.quit_cleanly(cx),
             "up" => {
-                self.step_sibling(-1);
+                self.step_sibling(-1, cx);
                 self.sync_window_title(window);
                 cx.notify();
             }
             "down" => {
-                self.step_sibling(1);
+                self.step_sibling(1, cx);
                 self.sync_window_title(window);
                 cx.notify();
             }
@@ -567,7 +790,7 @@ impl QuickLookView {
                 if self.is_media_document() {
                     self.skip_media_by(-SKIP_INTERVAL_US);
                 } else {
-                    self.step_pdf_page(-1);
+                    self.step_pdf_page(-1, cx);
                 }
                 cx.notify();
             }
@@ -575,7 +798,7 @@ impl QuickLookView {
                 if self.is_media_document() {
                     self.skip_media_by(SKIP_INTERVAL_US);
                 } else {
-                    self.step_pdf_page(1);
+                    self.step_pdf_page(1, cx);
                 }
                 cx.notify();
             }
@@ -593,7 +816,7 @@ impl QuickLookView {
             }
             "pageup" => {
                 if self.is_pdf_document() {
-                    self.step_pdf_page(-1);
+                    self.step_pdf_page(-1, cx);
                 } else {
                     let step = self.scrollbar.visible_items.saturating_sub(1).max(1) as isize;
                     self.scrollbar.scroll_by(-step);
@@ -602,7 +825,7 @@ impl QuickLookView {
             }
             "pagedown" => {
                 if self.is_pdf_document() {
-                    self.step_pdf_page(1);
+                    self.step_pdf_page(1, cx);
                 } else {
                     let step = self.scrollbar.visible_items.saturating_sub(1).max(1) as isize;
                     self.scrollbar.scroll_by(step);
@@ -611,7 +834,7 @@ impl QuickLookView {
             }
             "home" => {
                 if self.is_pdf_document() {
-                    self.jump_pdf_page(0);
+                    self.jump_pdf_page(0, cx);
                 } else {
                     self.scrollbar.offset = 0;
                 }
@@ -619,7 +842,7 @@ impl QuickLookView {
             }
             "end" => {
                 if self.is_pdf_document() {
-                    self.jump_pdf_page(usize::MAX);
+                    self.jump_pdf_page(usize::MAX, cx);
                 } else {
                     self.scrollbar.scroll_by(isize::MAX / 2);
                 }
@@ -1176,7 +1399,105 @@ impl QuickLookView {
         }
     }
 
-    fn render_viewport(&mut self, vp_w: f32, vp_h: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_loading_stage(&mut self, loading_path: &Path, started_at: Instant) -> gpui::Div {
+        self.scrollbar.update_bounds(0, 1);
+        let m = self.theme.metrics();
+        let is_dark = self.theme.is_dark();
+        let mat_bg = if is_dark {
+            tint_color(self.theme.panel_bg, 1.18)
+        } else {
+            0xeaeaea
+        };
+        let track_bg = if is_dark {
+            tint_color(self.theme.panel_bg, 1.32)
+        } else {
+            self.theme.doc_bg
+        };
+        let track_border = if is_dark {
+            tint_color(self.theme.panel_bg, 0.72)
+        } else {
+            tint_color(self.theme.panel_bg, B_DARKEN_2_TINT)
+        };
+        let file_name = loading_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| loading_path.display().to_string());
+        let icon = self.icons.get_or_load(loading_path, 48);
+
+        const TRACK_W: f32 = 220.0;
+        const TRACK_H: f32 = 12.0;
+        const BAR_W: f32 = 72.0;
+        let inner_w = TRACK_W - 2.0;
+        let inner_h = TRACK_H - 2.0;
+        let offset = indeterminate_bar_offset(started_at.elapsed().as_secs_f32(), inner_w, BAR_W);
+
+        // Authentic Haiku recessed indeterminate status bar with subtle top specular sheen.
+        let progress_track = div()
+            .w(px(TRACK_W))
+            .h(px(TRACK_H))
+            .rounded(px(3.0))
+            .bg(rgb(track_bg))
+            .border_1()
+            .border_color(rgb(track_border))
+            .overflow_hidden()
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(offset))
+                    .w(px(BAR_W))
+                    .h(px(inner_h))
+                    .rounded(px(2.0))
+                    .bg(rgb(self.theme.control_highlight))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(div().w_full().h(px(inner_h * 0.45)).bg(rgba(0xffffff38)))
+                    .child(div().w_full().flex_1())
+                    .child(div().w_full().h(px(1.0)).bg(rgba(0x00000028))),
+            );
+
+        div()
+            .size_full()
+            .bg(rgb(mat_bg))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.0))
+            .px(px(24.0))
+            .child(render_icon_slot(
+                icon,
+                48.0,
+                self.theme.control_highlight,
+                "QL",
+            ))
+            .child(
+                div()
+                    .max_w(px(480.0))
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_size(px(m.heading_font))
+                    .text_color(rgb(self.theme.panel_text))
+                    .child(file_name),
+            )
+            .child(progress_track)
+            .child(
+                div()
+                    .text_size(px(m.sub_font))
+                    .text_color(rgb(tint_color(self.theme.panel_text, 0.62)))
+                    .child(self.catalog.tr("Loading…").to_string()),
+            )
+    }
+
+    fn render_viewport(
+        &mut self,
+        vp_w: f32,
+        vp_h: f32,
+        show_loading: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let m = self.theme.metrics();
         let mat_bg = if self.theme.is_dark() {
             tint_color(self.theme.panel_bg, 1.18)
@@ -1185,8 +1506,46 @@ impl QuickLookView {
         };
         let border_col = tint_color(self.theme.panel_bg, B_DARKEN_2_TINT);
 
+        if show_loading
+            && let Some((loading_path, started_at)) =
+                self.loading.as_ref().map(|l| (l.path.clone(), l.started_at))
+        {
+            let loading_inner = div()
+                .size_full()
+                .border_1()
+                .border_color(rgb(border_col))
+                .child(self.render_loading_stage(&loading_path, started_at));
+            return div()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .overflow_hidden()
+                .px(px(8.0))
+                .py(px(6.0))
+                .bg(rgb(self.theme.panel_bg))
+                .child(recessed_outer_frame(&self.theme, true, loading_inner));
+        }
+
         let Some(doc) = self.document.clone() else {
             self.scrollbar.update_bounds(0, 1);
+            // During the initial 60 ms grace window before the first decode finishes,
+            // keep a calm recessed mat rather than flashing "Unable to preview file".
+            if self.loading.is_some() {
+                let blank_inner = div()
+                    .size_full()
+                    .border_1()
+                    .border_color(rgb(border_col))
+                    .bg(rgb(mat_bg));
+                return div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .bg(rgb(self.theme.panel_bg))
+                    .child(recessed_outer_frame(&self.theme, true, blank_inner));
+            }
             return div()
                 .flex_1()
                 .w_full()
@@ -1684,7 +2043,16 @@ impl Render for QuickLookView {
             let _ = window.drop_image(old);
         }
         self.sync_window_title(window);
-        if should_request_animation_frame(self.is_media_document(), self.media_controls.playing) {
+        let has_existing_doc = self.document.is_some();
+        let show_loading = self
+            .loading
+            .as_ref()
+            .is_some_and(|l| l.is_indicator_visible(has_existing_doc));
+        if should_request_animation_frame(
+            self.is_media_document() && !show_loading,
+            self.media_controls.playing,
+            show_loading,
+        ) {
             window.request_animation_frame();
         }
 
@@ -1695,52 +2063,86 @@ impl Render for QuickLookView {
 
         let cur_path = self.siblings.current_path().to_path_buf();
         let toolbar_icon = self.icons.get_or_load(&cur_path, 24);
-        let subtitle = self
-            .document
-            .as_ref()
-            .map(|d| {
-                d.toolbar_subtitle(
+        let loading_same_pdf_pages = self.loading.as_ref().and_then(|l| {
+            let doc = self.document.as_deref()?;
+            if doc.path != l.path {
+                return None;
+            }
+            match &doc.body {
+                PreviewBody::Pdf { total_pages, .. } if *total_pages > 1 => {
+                    Some((l.page, *total_pages))
+                }
+                _ => None,
+            }
+        });
+        let subtitle = if show_loading {
+            if let Some((target_page, total_pages)) = loading_same_pdf_pages {
+                format!(
+                    "{} {} {} {}",
                     self.catalog.tr("Page"),
+                    target_page + 1,
                     self.catalog.tr("of"),
-                    self.catalog.tr("items"),
-                    self.catalog.tr("lines"),
+                    total_pages
                 )
-            })
-            .unwrap_or_else(|| self.catalog.tr("No file selected").to_string());
-        let is_zoomable = self
-            .document
-            .as_deref()
-            .is_some_and(PreviewDocument::is_image_or_pdf);
-        let is_markdown = matches!(
-            self.document.as_ref().map(|d| &d.body),
-            Some(PreviewBody::Markdown { .. })
-        );
-        let has_multi_page = matches!(
-            self.document.as_ref().map(|d| &d.body),
-            Some(PreviewBody::Pdf { total_pages, .. }) if *total_pages > 1
-        );
-        let is_media = self.is_media_document();
+            } else if let Some(sz) = self.loading.as_ref().and_then(|l| l.size_label.as_ref()) {
+                sz.clone()
+            } else {
+                self.catalog.tr("Loading…").to_string()
+            }
+        } else {
+            self.document
+                .as_ref()
+                .map(|d| {
+                    d.toolbar_subtitle(
+                        self.catalog.tr("Page"),
+                        self.catalog.tr("of"),
+                        self.catalog.tr("items"),
+                        self.catalog.tr("lines"),
+                    )
+                })
+                .unwrap_or_else(|| self.catalog.tr("No file selected").to_string())
+        };
+        let is_zoomable = !show_loading
+            && self
+                .document
+                .as_deref()
+                .is_some_and(PreviewDocument::is_image_or_pdf);
+        let is_markdown = !show_loading
+            && matches!(
+                self.document.as_ref().map(|d| &d.body),
+                Some(PreviewBody::Markdown { .. })
+            );
+        let has_multi_page = loading_same_pdf_pages.is_some()
+            || (!show_loading
+                && matches!(
+                    self.document.as_ref().map(|d| &d.body),
+                    Some(PreviewBody::Pdf { total_pages, .. }) if *total_pages > 1
+                ));
+        let is_media = !show_loading && self.is_media_document();
         let primary_label = self.catalog.tr("Open").to_string();
 
-        let status_left = self
-            .document
-            .as_ref()
-            .map(|d| {
-                let kind_tr = self.catalog.tr(d.kind_key);
-                let fmt_tr = self.catalog.tr(&d.format_label);
-                let type_part = if kind_tr.eq_ignore_ascii_case(fmt_tr) {
-                    kind_tr.to_string()
-                } else {
-                    format!("{kind_tr} · {fmt_tr}")
-                };
-                format!(
-                    "{type_part}  |  {} {}  |  {}",
-                    self.catalog.tr("Modified"),
-                    d.modified_label,
-                    d.path.display()
-                )
-            })
-            .unwrap_or_else(|| cur_path.display().to_string());
+        let status_left = if show_loading || (self.loading.is_some() && self.document.is_none()) {
+            cur_path.display().to_string()
+        } else {
+            self.document
+                .as_ref()
+                .map(|d| {
+                    let kind_tr = self.catalog.tr(d.kind_key);
+                    let fmt_tr = self.catalog.tr(&d.format_label);
+                    let type_part = if kind_tr.eq_ignore_ascii_case(fmt_tr) {
+                        kind_tr.to_string()
+                    } else {
+                        format!("{kind_tr} · {fmt_tr}")
+                    };
+                    format!(
+                        "{type_part}  |  {} {}  |  {}",
+                        self.catalog.tr("Modified"),
+                        d.modified_label,
+                        d.path.display()
+                    )
+                })
+                .unwrap_or_else(|| cur_path.display().to_string())
+        };
 
         let mut right_controls = div().flex().flex_row().items_center().gap(px(6.0));
         if is_markdown {
@@ -1767,7 +2169,7 @@ impl Render for QuickLookView {
                     "<",
                     ButtonStyle::Compact,
                     cx.listener(|this, _ev, _win, cx| {
-                        this.step_pdf_page(-1);
+                        this.step_pdf_page(-1, cx);
                         cx.notify();
                     }),
                 ))
@@ -1776,7 +2178,7 @@ impl Render for QuickLookView {
                     ">",
                     ButtonStyle::Compact,
                     cx.listener(|this, _ev, _win, cx| {
-                        this.step_pdf_page(1);
+                        this.step_pdf_page(1, cx);
                         cx.notify();
                     }),
                 ));
@@ -1818,7 +2220,7 @@ impl Render for QuickLookView {
             cx.listener(|this, _ev, _win, cx| this.open_current(cx)),
         ));
 
-        let viewport = self.render_viewport(vp_w, vp_h, cx);
+        let viewport = self.render_viewport(vp_w, vp_h, show_loading, cx);
 
         div()
             .track_focus(&self.focus_handle)
@@ -2033,10 +2435,12 @@ mod tests {
     }
 
     #[test]
-    fn animation_frame_policy_only_ticks_during_active_media_playback() {
-        assert!(!should_request_animation_frame(false, false));
-        assert!(!should_request_animation_frame(false, true));
-        assert!(!should_request_animation_frame(true, false));
-        assert!(should_request_animation_frame(true, true));
+    fn animation_frame_policy_only_ticks_during_active_media_playback_or_loading() {
+        assert!(!should_request_animation_frame(false, false, false));
+        assert!(!should_request_animation_frame(false, true, false));
+        assert!(!should_request_animation_frame(true, false, false));
+        assert!(should_request_animation_frame(true, true, false));
+        assert!(should_request_animation_frame(false, false, true));
+        assert!(should_request_animation_frame(true, false, true));
     }
 }

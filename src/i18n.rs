@@ -95,6 +95,11 @@ mod tests {
         assert_eq!(fr.tr("Open"), "Ouvrir");
         assert_eq!(fr.tr("Next File"), "Fichier suivant");
         assert_eq!(fr.tr("Close"), "Fermer");
+        assert_eq!(fr.tr("Loading…"), "Chargement…");
+
+        assert_eq!(Catalog::for_locale("de_DE").tr("Loading…"), "Wird geladen…");
+        assert_eq!(Catalog::for_locale("es_ES").tr("Loading…"), "Cargando…");
+        assert_eq!(Catalog::for_locale("ja_JP").tr("Loading…"), "読み込み中…");
 
         let unknown = Catalog::for_locale("zz_ZZ");
         assert_eq!(unknown.tr("Open"), "Open");

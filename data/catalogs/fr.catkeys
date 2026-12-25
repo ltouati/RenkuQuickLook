@@ -34,3 +34,4 @@ Seek	QuickLook	Status bar hint for media seek shortcuts	Avancer / Reculer
 Playback unavailable	QuickLook	Fallback message when Media Kit decoder cannot open stream	Lecture indisponible
 Stereo	QuickLook	Audio channel layout label	Stéréo
 Mono	QuickLook	Audio channel layout label	Mono
+Loading…	QuickLook	Status label shown while decoding a preview in the background	Chargement…

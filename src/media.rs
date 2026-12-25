@@ -451,6 +451,12 @@ pub struct MediaSession {
     frame_scratch: Vec<u8>,
 }
 
+// SAFETY: `RenkuMediaSession` in `cpp/media_player_bridge.cpp` owns its own
+// `BMediaFile`, `BSoundPlayer`, and decode thread with internal mutex/atomic
+// synchronization and has no caller-thread affinity, so transferring exclusive
+// ownership from the decode worker thread to the UI thread is sound.
+unsafe impl Send for MediaSession {}
+
 impl MediaSession {
     pub fn open(path: &Path) -> Option<Self> {
         #[cfg(target_os = "haiku")]
