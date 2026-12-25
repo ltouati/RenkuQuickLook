@@ -1,0 +1,341 @@
+/*
+ * Copyright 2026, RenkuOS Contributors.
+ * SPDX-License-Identifier: MIT
+ *
+ * Native RenkuOS / Haiku C-ABI bridge for RenkuQuickLook:
+ * 1. Image decoding via BTranslationRoster / BTranslationUtils (PNG, JPEG,
+ *    WebP, AVIF, JXL, RAW, HEIC, HVIF, PSD, TIFF, GIF, BMP, PDFium, etc.)
+ * 2. MIME type & bounded BFS extended attribute inspection (BNode / BNodeInfo)
+ * 3. Live Tracker Space-bar & selection IPC ('qltg', 'qlup', B_REFS_RECEIVED)
+ *    via a BMessageFilter attached to be_app (no second BApplication needed).
+ */
+
+#include <Application.h>
+#include <Bitmap.h>
+#include <BitmapStream.h>
+#include <Entry.h>
+#include <File.h>
+#include <Locker.h>
+#include <Message.h>
+#include <MessageFilter.h>
+#include <Node.h>
+#include <NodeInfo.h>
+#include <Path.h>
+#include <TranslatorRoster.h>
+#include <TypeConstants.h>
+#include <fs_attr.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <new>
+#include <string>
+
+namespace {
+
+static constexpr uint32_t kMaxPreviewDim = 2048;
+static constexpr size_t kMaxIpcEvents = 32;
+
+struct IpcEvent {
+	int32_t     kind; // 1 = toggle ('qltg'), 2 = update ('qlup' / B_REFS_RECEIVED)
+	std::string path;
+};
+
+static BLocker sIpcLock("renku_ql_ipc");
+static std::deque<IpcEvent> sIpcQueue;
+static BMessageFilter* sIpcFilter = nullptr;
+
+static const uint32 kMsgQuickLookToggle = 'qltg';
+static const uint32 kMsgQuickLookUpdate = 'qlup';
+
+static bool
+extract_first_path(const BMessage* msg, std::string& outPath)
+{
+	if (msg == nullptr)
+		return false;
+	const char* direct = nullptr;
+	if (msg->FindString("path", &direct) == B_OK && direct != nullptr
+		&& direct[0] != '\0') {
+		outPath = direct;
+		return true;
+	}
+	entry_ref ref;
+	if (msg->FindRef("refs", &ref) == B_OK) {
+		BEntry entry(&ref, true);
+		BPath path;
+		if (entry.InitCheck() == B_OK && entry.GetPath(&path) == B_OK
+			&& path.Path() != nullptr) {
+			outPath = path.Path();
+			return true;
+		}
+	}
+	return false;
+}
+
+class QuickLookIpcFilter : public BMessageFilter {
+public:
+	QuickLookIpcFilter()
+		:
+		BMessageFilter(B_ANY_DELIVERY, B_ANY_SOURCE)
+	{
+	}
+
+	filter_result Filter(BMessage* message, BHandler** /*target*/) override
+	{
+		if (message == nullptr)
+			return B_DISPATCH_MESSAGE;
+
+		int32_t kind = 0;
+		if (message->what == kMsgQuickLookToggle) {
+			kind = 1;
+		} else if (message->what == kMsgQuickLookUpdate
+			|| message->what == B_REFS_RECEIVED) {
+			kind = 2;
+		} else {
+			return B_DISPATCH_MESSAGE;
+		}
+
+		std::string path;
+		extract_first_path(message, path);
+		if (sIpcLock.Lock()) {
+			if (sIpcQueue.size() < kMaxIpcEvents)
+				sIpcQueue.push_back(IpcEvent{kind, std::move(path)});
+			sIpcLock.Unlock();
+		}
+		return B_SKIP_MESSAGE;
+	}
+};
+
+} // namespace
+
+extern "C" {
+
+int32_t
+renku_ql_decode_image_bgra(const char* path, uint32_t max_dim,
+	uint8_t* out_bgra, uint32_t out_cap, uint32_t* out_w, uint32_t* out_h,
+	char* out_format, uint32_t format_cap)
+{
+	if (out_w != nullptr)
+		*out_w = 0;
+	if (out_h != nullptr)
+		*out_h = 0;
+	if (out_format != nullptr && format_cap > 0)
+		out_format[0] = '\0';
+
+	if (be_app == nullptr || path == nullptr || out_bgra == nullptr
+		|| out_w == nullptr || out_h == nullptr || max_dim == 0
+		|| max_dim > kMaxPreviewDim) {
+		return -1;
+	}
+
+	BFile file(path, B_READ_ONLY);
+	if (file.InitCheck() != B_OK)
+		return -2;
+
+	BTranslatorRoster* roster = BTranslatorRoster::Default();
+	if (roster == nullptr)
+		return -3;
+
+	translator_info info = {};
+	if (roster->Identify(&file, nullptr, &info, 0, nullptr, B_TRANSLATOR_BITMAP) != B_OK)
+		return -4;
+
+	if (out_format != nullptr && format_cap > 0 && info.name[0] != '\0')
+		strlcpy(out_format, info.name, format_cap);
+
+	BBitmapStream stream;
+	if (roster->Translate(&file, &info, nullptr, &stream, B_TRANSLATOR_BITMAP) != B_OK)
+		return -5;
+
+	BBitmap* bitmap = nullptr;
+	if (stream.DetachBitmap(&bitmap) != B_OK || bitmap == nullptr)
+		return -6;
+
+	// Convert non-32-bit color spaces if needed, else read directly.
+	uint32_t srcW = static_cast<uint32_t>(std::max(0, bitmap->Bounds().IntegerWidth() + 1));
+	uint32_t srcH = static_cast<uint32_t>(std::max(0, bitmap->Bounds().IntegerHeight() + 1));
+	if (srcW == 0 || srcH == 0 || bitmap->Bits() == nullptr
+		|| (bitmap->ColorSpace() != B_RGBA32 && bitmap->ColorSpace() != B_RGB32)) {
+		delete bitmap;
+		return -7;
+	}
+
+	uint32_t dstW = srcW;
+	uint32_t dstH = srcH;
+	if (dstW > max_dim || dstH > max_dim) {
+		double scale = std::min(
+			static_cast<double>(max_dim) / static_cast<double>(srcW),
+			static_cast<double>(max_dim) / static_cast<double>(srcH));
+		dstW = std::max<uint32_t>(1, static_cast<uint32_t>(srcW * scale));
+		dstH = std::max<uint32_t>(1, static_cast<uint32_t>(srcH * scale));
+	}
+
+	uint64_t needed = static_cast<uint64_t>(dstW) * static_cast<uint64_t>(dstH) * 4ULL;
+	if (needed > static_cast<uint64_t>(out_cap)) {
+		delete bitmap;
+		return -8;
+	}
+
+	const uint8_t* src = static_cast<const uint8_t*>(bitmap->Bits());
+	int32 srcStride = bitmap->BytesPerRow();
+	int32 bitsLen = bitmap->BitsLength();
+	if (srcStride <= 0 || bitsLen <= 0
+		|| static_cast<uint64_t>(bitsLen)
+			< static_cast<uint64_t>(srcH) * static_cast<uint64_t>(srcStride)) {
+		delete bitmap;
+		return -9;
+	}
+
+	const bool opaque = (bitmap->ColorSpace() == B_RGB32);
+	for (uint32_t y = 0; y < dstH; ++y) {
+		uint32_t sy = (dstH == srcH)
+			? y
+			: static_cast<uint32_t>((static_cast<uint64_t>(y) * srcH) / dstH);
+		const uint8_t* srow = src + static_cast<size_t>(sy) * static_cast<size_t>(srcStride);
+		uint8_t* drow = out_bgra + static_cast<size_t>(y) * static_cast<size_t>(dstW) * 4U;
+		if (dstW == srcW && !opaque) {
+			std::memcpy(drow, srow, static_cast<size_t>(dstW) * 4U);
+		} else {
+			for (uint32_t x = 0; x < dstW; ++x) {
+				uint32_t sx = (dstW == srcW)
+					? x
+					: static_cast<uint32_t>((static_cast<uint64_t>(x) * srcW) / dstW);
+				const uint8_t* sp = srow + static_cast<size_t>(sx) * 4U;
+				uint8_t* dp = drow + static_cast<size_t>(x) * 4U;
+				dp[0] = sp[0];
+				dp[1] = sp[1];
+				dp[2] = sp[2];
+				dp[3] = opaque ? 255 : sp[3];
+			}
+		}
+	}
+
+	*out_w = dstW;
+	*out_h = dstH;
+	delete bitmap;
+	return 0;
+}
+
+int32_t
+renku_ql_read_mime_and_attrs(const char* path, char* mime_out, uint32_t mime_cap,
+	char* attrs_out, uint32_t attrs_cap)
+{
+	if (mime_out != nullptr && mime_cap > 0)
+		mime_out[0] = '\0';
+	if (attrs_out != nullptr && attrs_cap > 0)
+		attrs_out[0] = '\0';
+	if (path == nullptr)
+		return -1;
+
+	BNode node(path);
+	if (node.InitCheck() != B_OK)
+		return -2;
+
+	BNodeInfo info(&node);
+	if (info.InitCheck() == B_OK && mime_out != nullptr && mime_cap > 0) {
+		char mimeBuf[B_MIME_TYPE_LENGTH] = {};
+		if (info.GetType(mimeBuf) == B_OK)
+			strlcpy(mime_out, mimeBuf, mime_cap);
+	}
+
+	if (attrs_out == nullptr || attrs_cap == 0)
+		return 0;
+
+	std::string accum;
+	char attrName[B_ATTR_NAME_LENGTH] = {};
+	int count = 0;
+	while (count < 32 && node.GetNextAttrName(attrName) == B_OK) {
+		attr_info ai = {};
+		if (node.GetAttrInfo(attrName, &ai) != B_OK)
+			continue;
+		std::string line(attrName);
+		line += "\t";
+		if ((ai.type == B_STRING_TYPE || ai.type == B_MIME_STRING_TYPE)
+			&& ai.size > 0 && ai.size <= 256) {
+			char valBuf[257] = {};
+			ssize_t got = node.ReadAttr(attrName, ai.type, 0, valBuf,
+				static_cast<size_t>(ai.size));
+			if (got > 0) {
+				valBuf[got] = '\0';
+				for (ssize_t i = 0; i < got; ++i) {
+					if (valBuf[i] == '\n' || valBuf[i] == '\r' || valBuf[i] == '\t')
+						valBuf[i] = ' ';
+				}
+				line += valBuf;
+			}
+		} else if (ai.type == B_INT32_TYPE && ai.size == 4) {
+			int32 v = 0;
+			if (node.ReadAttr(attrName, ai.type, 0, &v, 4) == 4) {
+				char num[32];
+				std::snprintf(num, sizeof(num), "%d", static_cast<int>(v));
+				line += num;
+			}
+		} else {
+			char desc[48];
+			std::snprintf(desc, sizeof(desc), "<%lld bytes>",
+				static_cast<long long>(ai.size));
+			line += desc;
+		}
+		line += "\n";
+		if (accum.size() + line.size() + 1 >= attrs_cap)
+			break;
+		accum += line;
+		count++;
+	}
+
+	strlcpy(attrs_out, accum.c_str(), attrs_cap);
+	return 0;
+}
+
+int32_t
+renku_ql_ipc_install(void)
+{
+	if (be_app == nullptr)
+		return -1;
+	if (!be_app->Lock())
+		return -2;
+	if (sIpcFilter == nullptr) {
+		sIpcFilter = new (std::nothrow) QuickLookIpcFilter();
+		if (sIpcFilter != nullptr)
+			be_app->AddCommonFilter(sIpcFilter);
+	}
+	be_app->Unlock();
+	return sIpcFilter != nullptr ? 0 : -3;
+}
+
+int32_t
+renku_ql_ipc_poll(int32_t* out_kind, char* out_path, uint32_t path_cap)
+{
+	if (out_kind == nullptr || out_path == nullptr || path_cap == 0)
+		return 0;
+	*out_kind = 0;
+	out_path[0] = '\0';
+
+	int32_t found = 0;
+	if (sIpcLock.Lock()) {
+		if (!sIpcQueue.empty()) {
+			IpcEvent ev = std::move(sIpcQueue.front());
+			sIpcQueue.pop_front();
+			*out_kind = ev.kind;
+			strlcpy(out_path, ev.path.c_str(), path_cap);
+			found = 1;
+		}
+		sIpcLock.Unlock();
+	}
+	return found;
+}
+
+void
+renku_ql_ipc_remove(void)
+{
+	if (be_app != nullptr && sIpcFilter != nullptr && be_app->Lock()) {
+		be_app->RemoveCommonFilter(sIpcFilter);
+		delete sIpcFilter;
+		sIpcFilter = nullptr;
+		be_app->Unlock();
+	}
+}
+
+} // extern "C"

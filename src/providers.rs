@@ -1,0 +1,810 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Pluggable `QuickLookProvider` architecture for RenkuQuickLook:
+//! - `ImageProvider` (Haiku `BTranslationRoster` + pure-Rust image decode fallback)
+//! - `PdfProvider` (page count + `pdftoppm`/`BTranslationRoster` rasterizer)
+//! - `TextMarkdownProvider` (64 KiB bounded read + binary guard + syntax highlighting)
+//! - `MediaProvider` (MP4/WAV header metadata inspection + MediaPlayer action)
+//! - `FolderAndMetadataProvider` (bounded 500-entry directory summary + BFS attrs)
+
+use crate::bridge::{self, DecodedImage, MAX_PREVIEW_IMAGE_DIM};
+use crate::format::{format_iec_bytes, format_modified_utc};
+use crate::syntax::{HighlightSpan, Language, highlight_line};
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Hard cap on bytes read into memory for text/source/Markdown previews (64 KiB).
+pub const MAX_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
+/// Hard cap on lines displayed in text/source previews.
+pub const MAX_TEXT_PREVIEW_LINES: usize = 400;
+/// Hard cap on directory entries scanned for folder previews.
+pub const MAX_FOLDER_SCAN_ENTRIES: usize = 500;
+/// Hard cap on bytes read into memory for pure-Rust image decoding (32 MiB).
+pub const MAX_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub enum PreviewBody {
+    Image {
+        image: DecodedImage,
+        original_dims: Option<(u32, u32)>,
+    },
+    Pdf {
+        page: usize,
+        total_pages: usize,
+        rendered: Option<DecodedImage>,
+        summary_lines: Vec<String>,
+    },
+    Text {
+        language: Language,
+        lines: Vec<Vec<HighlightSpan>>,
+        truncated: bool,
+        total_lines: usize,
+    },
+    Media {
+        format_label: String,
+        details: Vec<(String, String)>,
+    },
+    Folder {
+        item_count: usize,
+        capped: bool,
+        total_bytes: u64,
+        sample_entries: Vec<(String, bool, String)>,
+    },
+    Metadata {
+        details: Vec<(String, String)>,
+        bfs_attrs: Vec<(String, String)>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewDocument {
+    pub path: PathBuf,
+    pub file_name: String,
+    pub kind_key: &'static str,
+    pub format_label: String,
+    pub size_bytes: u64,
+    pub size_label: String,
+    pub modified_label: String,
+    pub mime_type: String,
+    pub body: PreviewBody,
+}
+
+impl PreviewDocument {
+    /// Toolbar subtitle (e.g. `Page 1 of 12 · 2.4 MiB`, `1920 × 1080 · 1.2 MiB`, `42 lines · 2.0 KiB`).
+    pub fn toolbar_subtitle(&self, tr_page: &str, tr_of: &str, tr_items: &str, tr_lines: &str) -> String {
+        match &self.body {
+            PreviewBody::Pdf { page, total_pages, .. } => {
+                format!("{tr_page} {} {tr_of} {} · {}", page + 1, (*total_pages).max(1), self.size_label)
+            }
+            PreviewBody::Image { image, original_dims } => {
+                let (w, h) = original_dims.unwrap_or((image.width, image.height));
+                format!("{w} × {h} · {}", self.size_label)
+            }
+            PreviewBody::Text { total_lines, .. } => {
+                format!("{total_lines} {tr_lines} · {}", self.size_label)
+            }
+            PreviewBody::Folder { item_count, capped, .. } => {
+                let plus = if *capped { "+" } else { "" };
+                format!("{item_count}{plus} {tr_items} · {}", self.size_label)
+            }
+            PreviewBody::Media { format_label, .. } => {
+                format!("{format_label} · {}", self.size_label)
+            }
+            PreviewBody::Metadata { .. } => {
+                format!("{} · {}", self.format_label, self.size_label)
+            }
+        }
+    }
+
+    pub fn is_media(&self) -> bool {
+        matches!(self.body, PreviewBody::Media { .. })
+    }
+
+    pub fn is_image_or_pdf(&self) -> bool {
+        matches!(self.body, PreviewBody::Image { .. } | PreviewBody::Pdf { .. })
+    }
+}
+
+pub trait QuickLookProvider: Send + Sync {
+    fn load(
+        &self,
+        path: &Path,
+        meta: &FileSummary,
+        page: usize,
+        cancel: &AtomicBool,
+    ) -> Option<PreviewDocument>;
+}
+
+#[derive(Debug, Clone)]
+pub struct FileSummary {
+    pub file_name: String,
+    pub ext: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub size_label: String,
+    pub modified_label: String,
+    pub mode: u32,
+    pub mime_type: String,
+    pub bfs_attrs: Vec<(String, String)>,
+}
+
+impl FileSummary {
+    pub fn collect(path: &Path) -> Option<Self> {
+        let md = std::fs::metadata(path).ok()?;
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let size_bytes = if md.is_dir() { 0 } else { md.len() };
+        let modified_label = md
+            .modified()
+            .map(format_modified_utc)
+            .unwrap_or_else(|_| "—".to_string());
+        let (native_mime, bfs_attrs) = bridge::read_mime_and_bfs_attrs(path);
+        let mime_type = native_mime.unwrap_or_else(|| infer_mime(md.is_dir(), &ext));
+        Some(Self {
+            file_name,
+            ext,
+            is_dir: md.is_dir(),
+            size_bytes,
+            size_label: format_iec_bytes(size_bytes),
+            modified_label,
+            mode: md.permissions().mode(),
+            mime_type,
+            bfs_attrs,
+        })
+    }
+}
+
+fn infer_mime(is_dir: bool, ext: &str) -> String {
+    if is_dir {
+        return "application/x-vnd.Be-directory".to_string();
+    }
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "jxl" => "image/jxl",
+        "heic" | "heif" => "image/heic",
+        "tif" | "tiff" => "image/tiff",
+        "hvif" => "image/x-hvif",
+        "raw" | "dng" | "cr2" | "nef" | "arw" => "image/x-raw",
+        "pdf" => "application/pdf",
+        "md" | "markdown" => "text/markdown",
+        "rs" => "text/x-rust",
+        "c" | "h" | "cpp" | "cc" | "hpp" => "text/x-c++src",
+        "py" => "text/x-python",
+        "sh" | "bash" => "text/x-shellscript",
+        "json" => "application/json",
+        "toml" | "yaml" | "yml" | "ini" | "conf" | "txt" | "log" | "catkeys" | "rdef" | "recipe" => {
+            "text/plain"
+        }
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "ogg" | "opus" => "audio/ogg",
+        _ => "application/octet-stream",
+    }
+    .to_string()
+}
+
+/// 1. Image provider (`BTranslationRoster` on RenkuOS + pure-Rust `image` fallback).
+pub struct ImageProvider;
+
+impl ImageProvider {
+    fn is_image_candidate(meta: &FileSummary) -> bool {
+        meta.mime_type.starts_with("image/")
+            || matches!(
+                meta.ext.as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "avif" | "jxl" | "heic"
+                    | "heif" | "tif" | "tiff" | "psd" | "ico" | "icns" | "hvif" | "qoi" | "ppm"
+                    | "tga" | "sgi" | "pcx" | "raw" | "dng" | "cr2" | "nef" | "arw"
+            )
+    }
+
+    fn decode_rust_fallback(path: &Path, meta: &FileSummary) -> Option<(DecodedImage, (u32, u32))> {
+        if meta.size_bytes == 0 || meta.size_bytes > MAX_IMAGE_FILE_BYTES {
+            return None;
+        }
+        let img = image::open(path).ok()?;
+        let orig = (img.width(), img.height());
+        if orig.0 == 0 || orig.1 == 0 {
+            return None;
+        }
+        let resized = if orig.0 > MAX_PREVIEW_IMAGE_DIM || orig.1 > MAX_PREVIEW_IMAGE_DIM {
+            img.thumbnail(MAX_PREVIEW_IMAGE_DIM, MAX_PREVIEW_IMAGE_DIM)
+        } else {
+            img
+        };
+        let rgba = resized.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        // Convert RGBA -> BGRA for GPUI RenderImage on RenkuOS Blade.
+        let mut bgra = rgba.into_raw();
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        Some((
+            DecodedImage {
+                width: w,
+                height: h,
+                bgra,
+                translator_name: meta.ext.to_ascii_uppercase(),
+            },
+            orig,
+        ))
+    }
+}
+
+impl QuickLookProvider for ImageProvider {
+    fn load(
+        &self,
+        path: &Path,
+        meta: &FileSummary,
+        _page: usize,
+        cancel: &AtomicBool,
+    ) -> Option<PreviewDocument> {
+        if meta.is_dir || !Self::is_image_candidate(meta) || cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (decoded, orig_dims) =
+            if let Some(native) = bridge::decode_via_translation_roster(path, MAX_PREVIEW_IMAGE_DIM) {
+                let dims = (native.width, native.height);
+                (native, Some(dims))
+            } else {
+                let (fallback, dims) = Self::decode_rust_fallback(path, meta)?;
+                (fallback, Some(dims))
+            };
+        let fmt = if decoded.translator_name.is_empty() {
+            meta.ext.to_ascii_uppercase()
+        } else {
+            decoded.translator_name.clone()
+        };
+        Some(PreviewDocument {
+            path: path.to_path_buf(),
+            file_name: meta.file_name.clone(),
+            kind_key: "Image",
+            format_label: fmt,
+            size_bytes: meta.size_bytes,
+            size_label: meta.size_label.clone(),
+            modified_label: meta.modified_label.clone(),
+            mime_type: meta.mime_type.clone(),
+            body: PreviewBody::Image {
+                image: decoded,
+                original_dims: orig_dims,
+            },
+        })
+    }
+}
+
+/// PDF provider: detects `%PDF-`, counts pages safely, and renders pages via
+/// `BTranslationRoster` (PDFium) when available.
+pub struct PdfProvider;
+
+impl PdfProvider {
+    fn is_pdf(path: &Path, meta: &FileSummary) -> bool {
+        if meta.ext == "pdf" || meta.mime_type == "application/pdf" {
+            return true;
+        }
+        let Ok(mut f) = File::open(path) else {
+            return false;
+        };
+        let mut magic = [0u8; 5];
+        f.read_exact(&mut magic).is_ok() && &magic == b"%PDF-"
+    }
+
+    fn estimate_page_count(path: &Path) -> usize {
+        let Ok(mut f) = File::open(path) else {
+            return 1;
+        };
+        // Bounded 512 KiB scan for `/Type /Page` markers (excluding `/Pages`).
+        let mut buf = Vec::new();
+        let _ = f.by_ref().take(512 * 1024).read_to_end(&mut buf);
+        let text = String::from_utf8_lossy(&buf);
+        let mut count = 0usize;
+        let bytes = text.as_bytes();
+        let needle = b"/Type";
+        let mut i = 0;
+        while i + needle.len() < bytes.len() {
+            if &bytes[i..i + needle.len()] == needle {
+                let tail = text[i + needle.len()..].trim_start();
+                if let Some(after) = tail.strip_prefix("/Page")
+                    && !after.starts_with('s')
+                    && !after.starts_with(|c: char| c.is_ascii_alphabetic())
+                {
+                    count += 1;
+                }
+                i += needle.len();
+            } else {
+                i += 1;
+            }
+        }
+        count.max(1)
+    }
+}
+
+impl QuickLookProvider for PdfProvider {
+    fn load(
+        &self,
+        path: &Path,
+        meta: &FileSummary,
+        page: usize,
+        cancel: &AtomicBool,
+    ) -> Option<PreviewDocument> {
+        if meta.is_dir || !Self::is_pdf(path, meta) || cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let total_pages = Self::estimate_page_count(path);
+        let clamped_page = page.min(total_pages.saturating_sub(1));
+        let rendered = bridge::decode_via_translation_roster(path, MAX_PREVIEW_IMAGE_DIM);
+        let format_label = rendered
+            .as_ref()
+            .filter(|r| !r.translator_name.is_empty())
+            .map(|r| format!("PDF · {}", r.translator_name))
+            .unwrap_or_else(|| "PDF".to_string());
+        let summary_lines = vec![
+            format!("Pages: {total_pages}"),
+            format!("Size: {}", meta.size_label),
+            format!("MIME: {}", meta.mime_type),
+        ];
+
+        Some(PreviewDocument {
+            path: path.to_path_buf(),
+            file_name: meta.file_name.clone(),
+            kind_key: "PDF Document",
+            format_label,
+            size_bytes: meta.size_bytes,
+            size_label: meta.size_label.clone(),
+            modified_label: meta.modified_label.clone(),
+            mime_type: meta.mime_type.clone(),
+            body: PreviewBody::Pdf {
+                page: clamped_page,
+                total_pages,
+                rendered,
+                summary_lines,
+            },
+        })
+    }
+}
+
+/// 3. Media provider (Audio / Video metadata inspection + MediaPlayer launch).
+pub struct MediaProvider;
+
+impl MediaProvider {
+    fn is_media(meta: &FileSummary) -> bool {
+        meta.mime_type.starts_with("video/")
+            || meta.mime_type.starts_with("audio/")
+            || matches!(
+                meta.ext.as_str(),
+                "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi" | "mp3" | "flac" | "wav" | "ogg"
+                    | "opus" | "m4a"
+            )
+    }
+
+    /// Bounded 16 KiB header inspection for MP4 `ftyp` brand or WAV RIFF PCM parameters.
+    fn inspect_media_header(path: &Path, meta: &FileSummary) -> Vec<(String, String)> {
+        let mut details = vec![
+            ("Format".to_string(), meta.ext.to_ascii_uppercase()),
+            ("MIME".to_string(), meta.mime_type.clone()),
+            ("Size".to_string(), meta.size_label.clone()),
+        ];
+        let Ok(mut f) = File::open(path) else {
+            return details;
+        };
+        let mut hdr = [0u8; 64];
+        let Ok(n) = f.read(&mut hdr) else {
+            return details;
+        };
+        // MP4 / ISO BMFF `ftyp` box
+        if n >= 12 && &hdr[4..8] == b"ftyp" {
+            let brand = String::from_utf8_lossy(&hdr[8..12]).trim().to_string();
+            if !brand.is_empty() {
+                details.push(("Container Brand".to_string(), brand));
+            }
+        }
+        // WAV RIFF PCM header
+        if n >= 36 && &hdr[0..4] == b"RIFF" && &hdr[8..12] == b"WAVE" && &hdr[12..16] == b"fmt " {
+            let channels = u16::from_le_bytes([hdr[22], hdr[23]]);
+            let sample_rate = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+            let bits = u16::from_le_bytes([hdr[34], hdr[35]]);
+            details.push((
+                "Audio Stream".to_string(),
+                format!("{channels} ch · {sample_rate} Hz · {bits}-bit PCM"),
+            ));
+        }
+        details
+    }
+}
+
+impl QuickLookProvider for MediaProvider {
+    fn load(
+        &self,
+        path: &Path,
+        meta: &FileSummary,
+        _page: usize,
+        cancel: &AtomicBool,
+    ) -> Option<PreviewDocument> {
+        if meta.is_dir || !Self::is_media(meta) || cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let details = Self::inspect_media_header(path, meta);
+        let fmt = if meta.ext.is_empty() {
+            meta.mime_type.clone()
+        } else {
+            meta.ext.to_ascii_uppercase()
+        };
+        Some(PreviewDocument {
+            path: path.to_path_buf(),
+            file_name: meta.file_name.clone(),
+            kind_key: "Audio / Video",
+            format_label: fmt.clone(),
+            size_bytes: meta.size_bytes,
+            size_label: meta.size_label.clone(),
+            modified_label: meta.modified_label.clone(),
+            mime_type: meta.mime_type.clone(),
+            body: PreviewBody::Media {
+                format_label: fmt,
+                details,
+            },
+        })
+    }
+}
+
+/// Text / Source Code / Markdown provider with strict 64 KiB read cap and
+/// binary NUL-byte guard.
+pub struct TextMarkdownProvider;
+
+impl QuickLookProvider for TextMarkdownProvider {
+    fn load(
+        &self,
+        path: &Path,
+        meta: &FileSummary,
+        _page: usize,
+        cancel: &AtomicBool,
+    ) -> Option<PreviewDocument> {
+        if meta.is_dir || cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let lang = Language::from_extension(&meta.ext);
+        let looks_text = lang != Language::Plain
+            || meta.mime_type.starts_with("text/")
+            || matches!(
+                meta.ext.as_str(),
+                "txt" | "log" | "catkeys" | "csv" | "xml" | "html" | "css" | "js" | "ts"
+            )
+            || meta.file_name.eq_ignore_ascii_case("Jamfile")
+            || meta.file_name.eq_ignore_ascii_case("README")
+            || meta.file_name.eq_ignore_ascii_case("LICENSE");
+
+        let mut file = File::open(path).ok()?;
+        let mut raw = Vec::with_capacity((meta.size_bytes as usize).min(MAX_TEXT_PREVIEW_BYTES + 1));
+        file.by_ref()
+            .take((MAX_TEXT_PREVIEW_BYTES + 1) as u64)
+            .read_to_end(&mut raw)
+            .ok()?;
+
+        // Reject binary files (NUL bytes in the first 4 KiB) even if extension is unknown.
+        let probe_len = raw.len().min(4096);
+        if raw[..probe_len].contains(&0) {
+            return None;
+        }
+        if !looks_text {
+            // Heuristic for extensionless files: allow only if >= 90% printable UTF-8.
+            let sample = std::str::from_utf8(&raw[..probe_len]).ok()?;
+            let printable = sample
+                .chars()
+                .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+                .count();
+            if sample.is_empty() || printable * 10 < sample.chars().count() * 9 {
+                return None;
+            }
+        }
+
+        let truncated = raw.len() > MAX_TEXT_PREVIEW_BYTES;
+        if truncated {
+            raw.truncate(MAX_TEXT_PREVIEW_BYTES);
+        }
+        let content = String::from_utf8_lossy(&raw);
+        let mut lines = Vec::new();
+        let mut total_lines = 0usize;
+        for line in content.lines() {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            total_lines += 1;
+            if lines.len() < MAX_TEXT_PREVIEW_LINES {
+                lines.push(highlight_line(line, lang));
+            }
+        }
+
+        Some(PreviewDocument {
+            path: path.to_path_buf(),
+            file_name: meta.file_name.clone(),
+            kind_key: "File",
+            format_label: lang.display_name().to_string(),
+            size_bytes: meta.size_bytes,
+            size_label: meta.size_label.clone(),
+            modified_label: meta.modified_label.clone(),
+            mime_type: meta.mime_type.clone(),
+            body: PreviewBody::Text {
+                language: lang,
+                lines,
+                truncated: truncated || total_lines > MAX_TEXT_PREVIEW_LINES,
+                total_lines,
+            },
+        })
+    }
+}
+
+/// 5. Fallback provider for directories and unknown/binary files (bounded scan + BFS attrs).
+pub struct FolderAndMetadataProvider;
+
+impl QuickLookProvider for FolderAndMetadataProvider {
+    fn load(
+        &self,
+        path: &Path,
+        meta: &FileSummary,
+        _page: usize,
+        cancel: &AtomicBool,
+    ) -> Option<PreviewDocument> {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        if meta.is_dir {
+            let mut item_count = 0usize;
+            let mut total_bytes = 0u64;
+            let mut capped = false;
+            let mut sample_entries = Vec::new();
+
+            if let Ok(rd) = std::fs::read_dir(path) {
+                for entry in rd.flatten() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    if item_count >= MAX_FOLDER_SCAN_ENTRIES {
+                        capped = true;
+                        break;
+                    }
+                    item_count += 1;
+                    let md = entry.metadata().ok();
+                    let is_dir = md.as_ref().is_some_and(|m| m.is_dir());
+                    let sz = md.as_ref().map(|m| if m.is_dir() { 0 } else { m.len() }).unwrap_or(0);
+                    total_bytes = total_bytes.saturating_add(sz);
+                    if sample_entries.len() < 30 {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        let sz_label = if is_dir {
+                            "Folder".to_string()
+                        } else {
+                            format_iec_bytes(sz)
+                        };
+                        sample_entries.push((name, is_dir, sz_label));
+                    }
+                }
+            }
+            sample_entries.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()))
+            });
+
+            return Some(PreviewDocument {
+                path: path.to_path_buf(),
+                file_name: meta.file_name.clone(),
+                kind_key: "Folder",
+                format_label: "Folder".to_string(),
+                size_bytes: total_bytes,
+                size_label: format_iec_bytes(total_bytes),
+                modified_label: meta.modified_label.clone(),
+                mime_type: meta.mime_type.clone(),
+                body: PreviewBody::Folder {
+                    item_count,
+                    capped,
+                    total_bytes,
+                    sample_entries,
+                },
+            });
+        }
+
+        let perms = format!("{:04o}", meta.mode & 0o7777);
+        let details = vec![
+            ("MIME Type".to_string(), meta.mime_type.clone()),
+            ("Size".to_string(), meta.size_label.clone()),
+            ("Permissions".to_string(), perms),
+            ("Modified".to_string(), meta.modified_label.clone()),
+            ("Location".to_string(), path.display().to_string()),
+        ];
+
+        Some(PreviewDocument {
+            path: path.to_path_buf(),
+            file_name: meta.file_name.clone(),
+            kind_key: "File",
+            format_label: meta.mime_type.clone(),
+            size_bytes: meta.size_bytes,
+            size_label: meta.size_label.clone(),
+            modified_label: meta.modified_label.clone(),
+            mime_type: meta.mime_type.clone(),
+            body: PreviewBody::Metadata {
+                details,
+                bfs_attrs: meta.bfs_attrs.clone(),
+            },
+        })
+    }
+}
+
+/// Ordered provider chain driving Quick Look previews with cancellation safety.
+pub struct QuickLookEngine {
+    providers: Vec<Box<dyn QuickLookProvider>>,
+}
+
+impl QuickLookEngine {
+    pub fn default_renku() -> Self {
+        Self {
+            providers: vec![
+                Box::new(ImageProvider),
+                Box::new(PdfProvider),
+                Box::new(MediaProvider),
+                Box::new(TextMarkdownProvider),
+                Box::new(FolderAndMetadataProvider),
+            ],
+        }
+    }
+
+    pub fn load_preview(
+        &self,
+        path: &Path,
+        page: usize,
+        cancel: &AtomicBool,
+    ) -> Option<PreviewDocument> {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let meta = FileSummary::collect(path)?;
+        for provider in &self.providers {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(doc) = provider.load(path, &meta, page, cancel) {
+                return Some(doc);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_provider_caps_oversized_files_and_highlights_code() {
+        let dir = std::env::temp_dir().join("renku_ql_text_cap_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let big_rs = dir.join("big.rs");
+        let chunk = "pub fn demo() -> u32 { 42 } // comment\n";
+        let big_content = chunk.repeat(4000); // > 150 KiB (> 64 KiB cap)
+        std::fs::write(&big_rs, &big_content).unwrap();
+
+        let engine = QuickLookEngine::default_renku();
+        let cancel = AtomicBool::new(false);
+        let doc = engine.load_preview(&big_rs, 0, &cancel).expect("text preview");
+        match doc.body {
+            PreviewBody::Text {
+                language,
+                lines,
+                truncated,
+                ..
+            } => {
+                assert_eq!(language, Language::Rust);
+                assert!(truncated);
+                assert!(lines.len() <= MAX_TEXT_PREVIEW_LINES);
+                assert!(!lines[0].is_empty());
+            }
+            other => panic!("expected Text preview, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_image_and_binary_files_fall_back_safely_to_metadata() {
+        let dir = std::env::temp_dir().join("renku_ql_corrupt_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let corrupt_png = dir.join("broken.png");
+        std::fs::write(&corrupt_png, [0x89, 0x50, 0x4e, 0x47, 0x00, 0x00, 0xff, 0xfe]).unwrap();
+
+        let engine = QuickLookEngine::default_renku();
+        let cancel = AtomicBool::new(false);
+        let doc = engine
+            .load_preview(&corrupt_png, 0, &cancel)
+            .expect("metadata fallback");
+        assert!(matches!(doc.body, PreviewBody::Metadata { .. }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_png_decodes_to_bgra_image_preview() {
+        let dir = std::env::temp_dir().join("renku_ql_png_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let png_path = dir.join("sample.png");
+        let img = image::RgbaImage::from_pixel(16, 8, image::Rgba([0x33, 0x66, 0x98, 0xff]));
+        img.save(&png_path).unwrap();
+
+        let engine = QuickLookEngine::default_renku();
+        let cancel = AtomicBool::new(false);
+        let doc = engine.load_preview(&png_path, 0, &cancel).expect("png preview");
+        match doc.body {
+            PreviewBody::Image { image, .. } => {
+                assert_eq!(image.width, 16);
+                assert_eq!(image.height, 8);
+                // First pixel in BGRA: B=0x98, G=0x66, R=0x33, A=0xff
+                assert_eq!(&image.bgra[0..4], &[0x98, 0x66, 0x33, 0xff]);
+            }
+            other => panic!("expected Image preview, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_media_folder_and_cancellation_behave_accurately() {
+        let dir = std::env::temp_dir().join("renku_ql_misc_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pdf = dir.join("spec.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7\n1 0 obj << /Type /Pages /Count 2 >>\n2 0 obj << /Type /Page >>\n3 0 obj << /Type /Page >>\n").unwrap();
+
+        let mp4 = dir.join("clip.mp4");
+        std::fs::write(&mp4, b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41").unwrap();
+
+        let engine = QuickLookEngine::default_renku();
+        let cancel = AtomicBool::new(false);
+
+        let pdf_doc = engine.load_preview(&pdf, 0, &cancel).expect("pdf");
+        match pdf_doc.body {
+            PreviewBody::Pdf { total_pages, .. } => assert_eq!(total_pages, 2),
+            other => panic!("expected Pdf, got {other:?}"),
+        }
+
+        let mp4_doc = engine.load_preview(&mp4, 0, &cancel).expect("mp4");
+        match mp4_doc.body {
+            PreviewBody::Media { details, .. } => {
+                assert!(details.iter().any(|(k, v)| k == "Container Brand" && v == "isom"));
+            }
+            other => panic!("expected Media, got {other:?}"),
+        }
+
+        let folder_doc = engine.load_preview(&dir, 0, &cancel).expect("folder");
+        match folder_doc.body {
+            PreviewBody::Folder { item_count, .. } => assert_eq!(item_count, 2),
+            other => panic!("expected Folder, got {other:?}"),
+        }
+
+        // Cancellation short-circuits immediately
+        cancel.store(true, Ordering::SeqCst);
+        assert!(engine.load_preview(&pdf, 0, &cancel).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

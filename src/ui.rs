@@ -1,0 +1,1010 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Pixel-accurate RenkuOS Quick Look GPUI view built on `renku-kit`
+//! (Haiku `BButton`, `BScrollBar`, `BBox`, `BSeparatorView`, `HaikuControlLook`,
+//! live `B_COLORS_UPDATED` Light/Dark support, and live Tracker IPC polling).
+
+use gpui::{
+    Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, RenderImage, ScrollDelta,
+    ScrollEvent, Styled, Window, div, img, px, rgb,
+};
+use image::{Frame, RgbaImage};
+use renku_kit::{
+    B_DARKEN_2_TINT, ButtonStyle, HaikuTheme, IconCache, ScrollBarState, recessed_outer_frame,
+    renku_badge, renku_button, renku_group_frame, renku_keycap, renku_separator,
+    renku_vertical_scrollbar, tint_color,
+};
+use renku_quicklook::bridge::{DecodedImage, TrackerIpcEvent, TrackerIpcGuard};
+use renku_quicklook::format::{SiblingList, step_zoom};
+use renku_quicklook::i18n::Catalog;
+use renku_quicklook::providers::{PreviewBody, PreviewDocument, QuickLookEngine};
+use renku_quicklook::syntax::TokenKind;
+use smallvec::smallvec;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub struct QuickLookView {
+    engine: QuickLookEngine,
+    catalog: Catalog,
+    theme: HaikuTheme,
+    icons: IconCache,
+    siblings: SiblingList,
+    document: Option<PreviewDocument>,
+    rendered_image: Option<Arc<RenderImage>>,
+    zoom_percent: u32,
+    pdf_page: usize,
+    scrollbar: ScrollBarState,
+    last_track_travel: f32,
+    focus_handle: FocusHandle,
+    cancel_flag: Arc<AtomicBool>,
+    ipc: TrackerIpcGuard,
+    pending_title: Option<String>,
+}
+
+impl QuickLookView {
+    pub fn new(
+        initial_path: PathBuf,
+        initial_page: usize,
+        catalog: Catalog,
+        theme: HaikuTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe_window_appearance(window, |this, _win, cx| {
+            this.theme = HaikuTheme::from_system();
+            cx.notify();
+        })
+        .detach();
+
+        let siblings = SiblingList::from_path(&initial_path);
+        let engine = QuickLookEngine::default_renku();
+        let ipc = TrackerIpcGuard::install();
+        let mut view = Self {
+            engine,
+            catalog,
+            theme,
+            icons: IconCache::new(),
+            siblings,
+            document: None,
+            rendered_image: None,
+            zoom_percent: 100,
+            pdf_page: initial_page,
+            scrollbar: ScrollBarState::new(),
+            last_track_travel: 240.0,
+            focus_handle: cx.focus_handle(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            ipc,
+            pending_title: None,
+        };
+        let target = view.siblings.current_path().to_path_buf();
+        view.load_path(&target, initial_page);
+        view
+    }
+
+    fn load_path(&mut self, path: &Path, page: usize) {
+        // Cancel any in-flight load before swapping.
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        self.cancel_flag = Arc::new(AtomicBool::new(false));
+        self.pdf_page = page;
+        self.scrollbar.offset = 0;
+
+        let doc = self.engine.load_preview(path, page, &self.cancel_flag);
+        self.rendered_image = doc.as_ref().and_then(|d| match &d.body {
+            PreviewBody::Image { image, .. } => decoded_to_render_image(image),
+            PreviewBody::Pdf { rendered: Some(img), .. } => decoded_to_render_image(img),
+            _ => None,
+        });
+        if let Some(ref d) = doc {
+            self.pending_title = Some(d.file_name.clone());
+        } else {
+            self.pending_title = Some(
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Quick Look".to_string()),
+            );
+        }
+        self.document = doc;
+    }
+
+    fn step_sibling(&mut self, delta: isize) {
+        let next = self.siblings.step(delta).to_path_buf();
+        self.zoom_percent = 100;
+        self.load_path(&next, 0);
+    }
+
+    fn step_pdf_page(&mut self, delta: isize) {
+        let Some(PreviewDocument {
+            body: PreviewBody::Pdf { page, total_pages, .. },
+            ..
+        }) = &self.document
+        else {
+            return;
+        };
+        if *total_pages <= 1 {
+            return;
+        }
+        let next = (*page as isize + delta).clamp(0, (*total_pages - 1) as isize) as usize;
+        if next != *page {
+            let cur = self.siblings.current_path().to_path_buf();
+            self.load_path(&cur, next);
+        }
+    }
+
+    fn open_current(&self, cx: &mut Context<Self>) {
+        let path = self.siblings.current_path();
+        let _ = Command::new("/bin/open").arg(path).spawn();
+        cx.quit();
+    }
+
+    fn poll_tracker_ipc(&mut self, cx: &mut Context<Self>) {
+        while let Some(ev) = self.ipc.poll() {
+            match ev {
+                TrackerIpcEvent::Toggle(None) => {
+                    cx.quit();
+                    return;
+                }
+                TrackerIpcEvent::Toggle(Some(p)) => {
+                    if p == self.siblings.current_path() {
+                        cx.quit();
+                        return;
+                    }
+                    self.siblings = SiblingList::from_path(&p);
+                    self.zoom_percent = 100;
+                    self.load_path(&p, 0);
+                    cx.notify();
+                }
+                TrackerIpcEvent::UpdateSelection(p) => {
+                    if p != self.siblings.current_path() {
+                        self.siblings = SiblingList::from_path(&p);
+                        self.zoom_percent = 100;
+                        self.load_path(&p, 0);
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "space" | "escape" => cx.quit(),
+            "up" => {
+                self.step_sibling(-1);
+                cx.notify();
+            }
+            "down" => {
+                self.step_sibling(1);
+                cx.notify();
+            }
+            "left" => {
+                self.step_pdf_page(-1);
+                cx.notify();
+            }
+            "right" => {
+                self.step_pdf_page(1);
+                cx.notify();
+            }
+            "enter" => self.open_current(cx),
+            _ => match event.keystroke.key_char.as_deref() {
+                Some("+") | Some("=") => {
+                    self.zoom_percent = step_zoom(self.zoom_percent, 1);
+                    cx.notify();
+                }
+                Some("-") => {
+                    self.zoom_percent = step_zoom(self.zoom_percent, -1);
+                    cx.notify();
+                }
+                Some("0") => {
+                    self.zoom_percent = 100;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let dy = match event.delta {
+            ScrollDelta::Lines(p) => p.y,
+            ScrollDelta::Pixels(p) => f32::from(p.y) / 24.0,
+        };
+        if dy > 0.1 {
+            self.scrollbar.scroll_by(-3);
+            cx.notify();
+        } else if dy < -0.1 {
+            self.scrollbar.scroll_by(3);
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scrollbar.is_dragging() {
+            let y = f32::from(event.position.y);
+            if self.scrollbar.drag_to(y, self.last_track_travel) {
+                cx.notify();
+            }
+        }
+    }
+
+    fn on_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scrollbar.is_dragging() {
+            self.scrollbar.end_drag();
+            cx.notify();
+        }
+    }
+
+    fn token_color(&self, kind: TokenKind) -> u32 {
+        if self.theme.is_dark() {
+            match kind {
+                TokenKind::Normal => self.theme.doc_text,
+                TokenKind::Heading => 0x7cb7ff,
+                TokenKind::Keyword => 0xc792ea,
+                TokenKind::StringLit => 0xa3d977,
+                TokenKind::Comment => 0x8a94a0,
+                TokenKind::Number => 0xf7b267,
+                TokenKind::Bullet => 0x7cb7ff,
+            }
+        } else {
+            match kind {
+                TokenKind::Normal => self.theme.doc_text,
+                TokenKind::Heading => 0x1b4b82,
+                TokenKind::Keyword => 0x7a288a,
+                TokenKind::StringLit => 0x1f6b2e,
+                TokenKind::Comment => 0x6a737d,
+                TokenKind::Number => 0xb35300,
+                TokenKind::Bullet => 0x336698,
+            }
+        }
+    }
+
+    fn render_viewport(&mut self, vp_w: f32, vp_h: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let m = self.theme.metrics();
+        let mat_bg = if self.theme.is_dark() {
+            tint_color(self.theme.panel_bg, 1.18)
+        } else {
+            0xeaeaea
+        };
+        let border_col = tint_color(self.theme.panel_bg, B_DARKEN_2_TINT);
+
+        let Some(doc) = self.document.clone() else {
+            self.scrollbar.update_bounds(0, 1);
+            return div()
+                .flex_1()
+                .w_full()
+                .bg(rgb(mat_bg))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(m.plain_font))
+                .text_color(rgb(tint_color(self.theme.panel_text, 0.6)))
+                .child(self.catalog.tr("Unable to preview file").to_string());
+        };
+
+        let content_el: gpui::Div = match &doc.body {
+            PreviewBody::Image { image, .. } => {
+                self.scrollbar.update_bounds(0, 1);
+                let avail_w = (vp_w - 40.0).max(120.0);
+                let avail_h = (vp_h - 40.0).max(120.0);
+                let fit = (avail_w / (image.width.max(1) as f32))
+                    .min(avail_h / (image.height.max(1) as f32))
+                    .min(1.0);
+                let scale = fit * (self.zoom_percent as f32 / 100.0);
+                let draw_w = ((image.width as f32) * scale).max(16.0);
+                let draw_h = ((image.height as f32) * scale).max(16.0);
+
+                if let Some(handle) = self.rendered_image.clone() {
+                    div()
+                        .size_full()
+                        .bg(rgb(mat_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .bg(rgb(self.theme.doc_bg))
+                                .border_1()
+                                .border_color(rgb(border_col))
+                                .child(img(handle).w(px(draw_w)).h(px(draw_h))),
+                        )
+                } else {
+                    div()
+                        .size_full()
+                        .bg(rgb(mat_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(self.catalog.tr("Unable to preview file").to_string())
+                }
+            }
+            PreviewBody::Pdf {
+                page,
+                total_pages,
+                rendered,
+                summary_lines,
+            } => {
+                self.scrollbar.update_bounds(0, 1);
+                if let (Some(img_data), Some(handle)) = (rendered, self.rendered_image.clone()) {
+                    let avail_w = (vp_w - 48.0).max(160.0);
+                    let avail_h = (vp_h - 32.0).max(160.0);
+                    let fit = (avail_w / (img_data.width.max(1) as f32))
+                        .min(avail_h / (img_data.height.max(1) as f32))
+                        .min(1.0);
+                    let scale = fit * (self.zoom_percent as f32 / 100.0);
+                    let draw_w = ((img_data.width as f32) * scale).max(32.0);
+                    let draw_h = ((img_data.height as f32) * scale).max(32.0);
+                    div()
+                        .size_full()
+                        .bg(rgb(mat_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .bg(rgb(0xffffff))
+                                .border_1()
+                                .border_color(rgb(border_col))
+                                .child(img(handle).w(px(draw_w)).h(px(draw_h))),
+                        )
+                } else {
+                    let icon = self.icons.get_or_load(&doc.path, 48);
+                    let mut sheet = div()
+                        .w(px(460.0))
+                        .bg(rgb(self.theme.doc_bg))
+                        .border_1()
+                        .border_color(rgb(border_col))
+                        .p(px(22.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(render_icon_slot(icon, 48.0, self.theme.control_highlight, "PDF"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(m.heading_font))
+                                                .text_color(rgb(self.theme.doc_text))
+                                                .child(doc.file_name.clone()),
+                                        )
+                                        .child(renku_badge(
+                                            &self.theme,
+                                            format!(
+                                                "{} {} {} {}",
+                                                self.catalog.tr("Page"),
+                                                page + 1,
+                                                self.catalog.tr("of"),
+                                                (*total_pages).max(1)
+                                            ),
+                                        )),
+                                ),
+                        )
+                        .child(renku_separator(&self.theme));
+                    for line in summary_lines {
+                        sheet = sheet.child(
+                            div()
+                                .text_size(px(m.plain_font))
+                                .text_color(rgb(self.theme.doc_text))
+                                .child(line.clone()),
+                        );
+                    }
+                    div()
+                        .size_full()
+                        .bg(rgb(mat_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(sheet)
+                }
+            }
+            PreviewBody::Text {
+                lines, truncated, ..
+            } => {
+                let line_h = (m.plain_font + 6.0).max(18.0);
+                let visible = ((vp_h - 32.0) / line_h).floor().max(1.0) as usize;
+                self.scrollbar.update_bounds(lines.len(), visible);
+
+                let start = self.scrollbar.offset;
+                let end = (start + self.scrollbar.visible_items).min(lines.len());
+                let mut col = div()
+                    .size_full()
+                    .bg(rgb(self.theme.doc_bg))
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden();
+
+                let gutter_fg = tint_color(self.theme.doc_text, 0.55);
+                for (i, spans) in lines[start..end].iter().enumerate() {
+                    let line_no = start + i + 1;
+                    let mut row = div()
+                        .w_full()
+                        .h(px(line_h))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .w(px(40.0))
+                                .pr(px(10.0))
+                                .text_size(px(m.sub_font))
+                                .text_color(rgb(gutter_fg))
+                                .child(format!("{line_no:>4}")),
+                        );
+                    let mut text_row = div()
+                        .flex_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .overflow_hidden();
+                    for span in spans {
+                        text_row = text_row.child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(px(m.plain_font))
+                                .text_color(rgb(self.token_color(span.kind)))
+                                .child(span.text.clone()),
+                        );
+                    }
+                    row = row.child(text_row);
+                    col = col.child(row);
+                }
+
+                if *truncated && end >= lines.len() {
+                    col = col.child(
+                        div()
+                            .mt(px(6.0))
+                            .text_size(px(m.sub_font))
+                            .text_color(rgb(gutter_fg))
+                            .child(self.catalog.tr("Truncated at 64 KiB preview limit").to_string()),
+                    );
+                }
+                col
+            }
+            PreviewBody::Media { details, .. } => {
+                self.scrollbar.update_bounds(0, 1);
+                let icon = self.icons.get_or_load(&doc.path, 48);
+                let mut card = div()
+                    .w(px(500.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(14.0))
+                            .child(render_icon_slot(icon, 48.0, self.theme.control_highlight, "AV"))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(m.heading_font))
+                                            .text_color(rgb(self.theme.panel_text))
+                                            .child(doc.file_name.clone()),
+                                    )
+                                    .child(renku_badge(
+                                        &self.theme,
+                                        self.catalog.tr("Audio / Video"),
+                                    )),
+                            ),
+                    )
+                    .child(renku_separator(&self.theme));
+
+                let mut rows = div().w_full().p(px(12.0)).flex().flex_col().gap(px(6.0));
+                for (k, v) in details {
+                    rows = rows.child(metadata_row(&self.theme, k, v));
+                }
+                card = card.child(div().w_full().child(renku_group_frame(&self.theme, rows)));
+
+                div()
+                    .size_full()
+                    .bg(rgb(mat_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(20.0))
+                    .child(card)
+            }
+            PreviewBody::Folder {
+                sample_entries, ..
+            } => {
+                let row_h = m.plain_font + 14.0;
+                let visible = ((vp_h - 20.0) / row_h).floor().max(1.0) as usize;
+                self.scrollbar.update_bounds(sample_entries.len(), visible);
+
+                let start = self.scrollbar.offset;
+                let end = (start + self.scrollbar.visible_items).min(sample_entries.len());
+                let divider = if self.theme.is_dark() {
+                    tint_color(self.theme.doc_bg, 0.85)
+                } else {
+                    tint_color(self.theme.doc_bg, 1.07)
+                };
+                let mut col = div()
+                    .size_full()
+                    .bg(rgb(self.theme.doc_bg))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden();
+                for (name, is_dir, sz) in &sample_entries[start..end] {
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .h(px(row_h))
+                            .px(px(14.0))
+                            .border_b_1()
+                            .border_color(rgb(divider))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(px(m.plain_font))
+                                    .text_color(rgb(self.theme.doc_text))
+                                    .child(if *is_dir {
+                                        format!("{name}/")
+                                    } else {
+                                        name.clone()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(m.sub_font))
+                                    .text_color(rgb(tint_color(self.theme.doc_text, 0.58)))
+                                    .child(self.catalog.tr(sz).to_string()),
+                            ),
+                    );
+                }
+                col
+            }
+            PreviewBody::Metadata { details, bfs_attrs } => {
+                self.scrollbar.update_bounds(0, 1);
+                let icon = self.icons.get_or_load(&doc.path, 48);
+                let mut det_rows = div().w_full().p(px(12.0)).flex().flex_col().gap(px(5.0));
+                for (k, v) in details {
+                    det_rows = det_rows.child(metadata_row(&self.theme, self.catalog.tr(k), v));
+                }
+                let mut attr_rows = div().w_full().p(px(12.0)).flex().flex_col().gap(px(4.0));
+                if bfs_attrs.is_empty() {
+                    attr_rows = attr_rows.child(
+                        div()
+                            .text_size(px(m.sub_font))
+                            .text_color(rgb(tint_color(self.theme.panel_text, 0.6)))
+                            .child(self.catalog.tr("No BFS attributes").to_string()),
+                    );
+                } else {
+                    for (k, v) in bfs_attrs.iter().take(8) {
+                        attr_rows = attr_rows.child(metadata_row(&self.theme, k, v));
+                    }
+                }
+                div()
+                    .size_full()
+                    .bg(rgb(self.theme.panel_bg))
+                    .p(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(14.0))
+                            .child(render_icon_slot(icon, 48.0, self.theme.control_highlight, "FILE"))
+                            .child(
+                                div()
+                                    .text_size(px(m.heading_font))
+                                    .text_color(rgb(self.theme.panel_text))
+                                    .child(doc.file_name.clone()),
+                            ),
+                    )
+                    .child(div().w_full().child(renku_group_frame(&self.theme, det_rows)))
+                    .child(
+                        div()
+                            .text_size(px(m.sub_font))
+                            .text_color(rgb(tint_color(self.theme.panel_text, 0.65)))
+                            .child(self.catalog.tr("BFS Attributes").to_string()),
+                    )
+                    .child(div().w_full().child(renku_group_frame(&self.theme, attr_rows)))
+            }
+        };
+
+        let mut scroll_inner = div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .border_1()
+            .border_color(rgb(border_col))
+            .on_scroll(cx.listener(Self::on_scroll))
+            .child(div().flex_1().h_full().overflow_hidden().child(content_el));
+
+        if self.scrollbar.is_scrollable() {
+            let arrow_count = if self.theme.double_arrows { 4.0 } else { 2.0 };
+            let track_h = (vp_h - arrow_count * m.scrollbar_breadth).max(m.min_knob_size);
+            let (_, _, travel) = self.scrollbar.thumb_geometry(
+                track_h,
+                self.theme.proportional_scrollbar,
+                m.min_knob_size,
+            );
+            self.last_track_travel = travel;
+
+            let entity = cx.entity().clone();
+            let entity_page = entity.clone();
+            scroll_inner = scroll_inner.child(renku_vertical_scrollbar(
+                &self.theme,
+                &self.scrollbar,
+                vp_h,
+                move |delta, _win, app| {
+                    entity.update(app, |this, cx| {
+                        this.scrollbar.scroll_by(delta);
+                        cx.notify();
+                    });
+                },
+                move |delta, _win, app| {
+                    entity_page.update(app, |this, cx| {
+                        this.scrollbar.scroll_by(delta);
+                        cx.notify();
+                    });
+                },
+                cx.listener(|this, ev: &MouseDownEvent, _win, cx| {
+                    this.scrollbar.begin_drag(f32::from(ev.position.y));
+                    cx.notify();
+                }),
+            ));
+        }
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .overflow_hidden()
+            .px(px(8.0))
+            .py(px(6.0))
+            .bg(rgb(self.theme.panel_bg))
+            .child(recessed_outer_frame(&self.theme, true, scroll_inner))
+    }
+}
+
+fn decoded_to_render_image(decoded: &DecodedImage) -> Option<Arc<RenderImage>> {
+    let img = RgbaImage::from_raw(decoded.width, decoded.height, decoded.bgra.clone())?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
+}
+
+fn render_icon_slot(
+    handle: Option<Arc<RenderImage>>,
+    size_px: f32,
+    fallback_bg: u32,
+    fallback_text: &'static str,
+) -> gpui::Div {
+    if let Some(h) = handle {
+        div()
+            .w(px(size_px))
+            .h(px(size_px))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(img(h).w(px(size_px)).h(px(size_px)))
+    } else {
+        div()
+            .w(px(size_px))
+            .h(px(size_px))
+            .rounded(px(3.0))
+            .bg(rgb(fallback_bg))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px((size_px * 0.30).max(10.0)))
+            .text_color(rgb(0xffffff))
+            .child(fallback_text)
+    }
+}
+
+fn metadata_row(theme: &HaikuTheme, key: &str, value: &str) -> gpui::Div {
+    let m = theme.metrics();
+    div()
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .child(
+            div()
+                .w(px(140.0))
+                .whitespace_nowrap()
+                .text_size(px(m.sub_font))
+                .text_color(rgb(tint_color(theme.panel_text, 0.62)))
+                .child(key.to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_size(px(m.plain_font))
+                .text_color(rgb(theme.panel_text))
+                .child(value.to_string()),
+        )
+}
+
+impl Focusable for QuickLookView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for QuickLookView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.focus_handle.is_focused(window) {
+            window.focus(&self.focus_handle, cx);
+        }
+        self.poll_tracker_ipc(cx);
+        if let Some(title) = self.pending_title.take() {
+            window.set_window_title(&title);
+        }
+        window.request_animation_frame();
+
+        let m = self.theme.metrics();
+        let vp_size = window.viewport_size();
+        let vp_w = f32::from(vp_size.width).max(320.0);
+        let vp_h = (f32::from(vp_size.height) - 96.0).max(160.0);
+
+        let cur_path = self.siblings.current_path().to_path_buf();
+        let toolbar_icon = self.icons.get_or_load(&cur_path, 24);
+        let subtitle = self
+            .document
+            .as_ref()
+            .map(|d| {
+                d.toolbar_subtitle(
+                    self.catalog.tr("Page"),
+                    self.catalog.tr("of"),
+                    self.catalog.tr("items"),
+                    self.catalog.tr("lines"),
+                )
+            })
+            .unwrap_or_else(|| self.catalog.tr("No file selected").to_string());
+        let is_zoomable = self
+            .document
+            .as_ref()
+            .is_some_and(PreviewDocument::is_image_or_pdf);
+        let has_multi_page = matches!(
+            self.document.as_ref().map(|d| &d.body),
+            Some(PreviewBody::Pdf { total_pages, .. }) if *total_pages > 1
+        );
+        let primary_label = if self.document.as_ref().is_some_and(PreviewDocument::is_media) {
+            self.catalog.tr("Play").to_string()
+        } else {
+            self.catalog.tr("Open").to_string()
+        };
+
+        let status_left = self
+            .document
+            .as_ref()
+            .map(|d| {
+                let kind_tr = self.catalog.tr(d.kind_key);
+                let fmt_tr = self.catalog.tr(&d.format_label);
+                let type_part = if kind_tr.eq_ignore_ascii_case(fmt_tr) {
+                    kind_tr.to_string()
+                } else {
+                    format!("{kind_tr} · {fmt_tr}")
+                };
+                format!(
+                    "{type_part}  |  {} {}  |  {}",
+                    self.catalog.tr("Modified"),
+                    d.modified_label,
+                    d.path.display()
+                )
+            })
+            .unwrap_or_else(|| cur_path.display().to_string());
+
+        let mut right_controls = div().flex().flex_row().items_center().gap(px(6.0));
+        if has_multi_page {
+            right_controls = right_controls
+                .child(renku_button(
+                    &self.theme,
+                    "<",
+                    ButtonStyle::Compact,
+                    cx.listener(|this, _ev, _win, cx| {
+                        this.step_pdf_page(-1);
+                        cx.notify();
+                    }),
+                ))
+                .child(renku_button(
+                    &self.theme,
+                    ">",
+                    ButtonStyle::Compact,
+                    cx.listener(|this, _ev, _win, cx| {
+                        this.step_pdf_page(1);
+                        cx.notify();
+                    }),
+                ));
+        }
+        if is_zoomable {
+            right_controls = right_controls
+                .child(renku_button(
+                    &self.theme,
+                    "-",
+                    ButtonStyle::Compact,
+                    cx.listener(|this, _ev, _win, cx| {
+                        this.zoom_percent = step_zoom(this.zoom_percent, -1);
+                        cx.notify();
+                    }),
+                ))
+                .child(renku_button(
+                    &self.theme,
+                    format!("{}%", self.zoom_percent),
+                    ButtonStyle::Compact,
+                    cx.listener(|this, _ev, _win, cx| {
+                        this.zoom_percent = 100;
+                        cx.notify();
+                    }),
+                ))
+                .child(renku_button(
+                    &self.theme,
+                    "+",
+                    ButtonStyle::Compact,
+                    cx.listener(|this, _ev, _win, cx| {
+                        this.zoom_percent = step_zoom(this.zoom_percent, 1);
+                        cx.notify();
+                    }),
+                ));
+        }
+        right_controls = right_controls.child(renku_button(
+            &self.theme,
+            primary_label,
+            ButtonStyle::Default,
+            cx.listener(|this, _ev, _win, cx| this.open_current(cx)),
+        ));
+
+        let viewport = self.render_viewport(vp_w, vp_h, cx);
+
+        div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .size_full()
+            .bg(rgb(self.theme.panel_bg))
+            .flex()
+            .flex_col()
+            // Authentic Haiku Toolbar with generous vertical padding for Default button bezel
+            .child(
+                div()
+                    .w_full()
+                    .h(px(52.0))
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .bg(rgb(self.theme.panel_bg))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .overflow_hidden()
+                            .child(render_icon_slot(
+                                toolbar_icon,
+                                24.0,
+                                self.theme.control_highlight,
+                                "QL",
+                            ))
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_size(px(m.plain_font))
+                                    .text_color(rgb(self.theme.panel_text))
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(right_controls),
+            )
+            .child(renku_separator(&self.theme))
+            // Main Preview Viewport
+            .child(viewport)
+            .child(renku_separator(&self.theme))
+            // Bottom Status Bar
+            .child(
+                div()
+                    .w_full()
+                    .h(px(30.0))
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .bg(rgb(self.theme.panel_bg))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_size(px(m.sub_font))
+                            .text_color(rgb(tint_color(self.theme.panel_text, 0.72)))
+                            .child(status_left),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(renku_keycap(&self.theme, "Up/Down"))
+                                    .child(
+                                        div()
+                                            .text_size(px(m.sub_font))
+                                            .text_color(rgb(self.theme.panel_text))
+                                            .child(self.catalog.tr("Next File").to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_this, _ev, _win, cx| cx.quit()),
+                                    )
+                                    .child(renku_keycap(&self.theme, "Space"))
+                                    .child(
+                                        div()
+                                            .text_size(px(m.sub_font))
+                                            .text_color(rgb(self.theme.panel_text))
+                                            .child(self.catalog.tr("Close").to_string()),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+}

@@ -1,0 +1,21 @@
+[package]
+name = "renku-quicklook"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Space-bar Quick Look file previewer for RenkuOS Tracker built on GPUI (gpui.rs)"
+
+[[bin]]
+name = "renku-quicklook"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false }
+gpui-renku = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+renku-kit = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+renku-window = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+smallvec = "1.15"
+
+[build-dependencies]
+cc = "1.2"

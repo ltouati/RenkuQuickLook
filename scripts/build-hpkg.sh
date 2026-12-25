@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Copyright 2026, RenkuOS Contributors.
+# SPDX-License-Identifier: MIT
+#
+# Build a standalone RenkuOS/Haiku .hpkg package for RenkuQuickLook.
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+VERSION="${VERSION:-0.1.0}"
+BINARY="${BINARY:-$ROOT_DIR/target/x86_64-unknown-haiku/release/renku-quicklook}"
+OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
+PACKAGE_TOOL="${PACKAGE_TOOL:-}"
+
+if [[ -z "$PACKAGE_TOOL" ]]; then
+  if command -v package >/dev/null 2>&1; then
+    PACKAGE_TOOL="$(command -v package)"
+  elif [[ -x "/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64/objects/linux/x86_64/release/tools/package/package" ]]; then
+    PACKAGE_TOOL="/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64/objects/linux/x86_64/release/tools/package/package"
+    export LD_LIBRARY_PATH="/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64/objects/linux/lib:${LD_LIBRARY_PATH:-}"
+  else
+    echo "Error: Haiku 'package' tool not found. Set PACKAGE_TOOL=/path/to/package." >&2
+    exit 1
+  fi
+fi
+
+if [[ ! -f "$BINARY" ]]; then
+  echo "Error: binary not found at $BINARY. Build first with:" >&2
+  echo "  cargo build -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku" >&2
+  exit 1
+fi
+
+STAGE_DIR="$(mktemp -d)"
+trap 'rm -rf "$STAGE_DIR"' EXIT
+
+mkdir -p "$STAGE_DIR/apps"
+mkdir -p "$STAGE_DIR/bin"
+mkdir -p "$STAGE_DIR/data/licenses"
+mkdir -p "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-QuickLook"
+mkdir -p "$OUT_DIR"
+
+cp "$BINARY" "$STAGE_DIR/apps/RenkuQuickLook"
+chmod 0755 "$STAGE_DIR/apps/RenkuQuickLook"
+
+RC_TOOL="${RC_TOOL:-/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64/objects/linux/x86_64/release/tools/rc/rc}"
+XRES_TOOL="${XRES_TOOL:-/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64/objects/linux/x86_64/release/tools/xres}"
+RESATTR_TOOL="${RESATTR_TOOL:-/home/ltouati/projects/haiku/haiku-nvmm/generated.x86_64/objects/linux/x86_64/release/tools/resattr/resattr}"
+if [[ -x "$RC_TOOL" && -x "$XRES_TOOL" && -f "$ROOT_DIR/packaging/RenkuQuickLook.rdef" ]]; then
+  "$RC_TOOL" -o "$STAGE_DIR/app.rsrc" "$ROOT_DIR/packaging/RenkuQuickLook.rdef"
+  "$XRES_TOOL" -o "$STAGE_DIR/apps/RenkuQuickLook" "$STAGE_DIR/app.rsrc"
+  if [[ -x "$RESATTR_TOOL" ]]; then
+    "$RESATTR_TOOL" -O -o "$STAGE_DIR/apps/RenkuQuickLook" "$STAGE_DIR/app.rsrc"
+  fi
+  rm -f "$STAGE_DIR/app.rsrc"
+  echo "[OK] Embedded HVIF icon + B_SINGLE_LAUNCH | B_BACKGROUND_APP resources"
+fi
+
+ln -sf "../apps/RenkuQuickLook" "$STAGE_DIR/bin/renku-quicklook"
+cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/data/licenses/MIT"
+cp "$ROOT_DIR"/data/catalogs/*.catkeys \
+  "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-QuickLook/"
+sed "s/@VERSION@/$VERSION/g" "$ROOT_DIR/packaging/PackageInfo.in" > "$STAGE_DIR/.PackageInfo"
+
+HPKG_PATH="$OUT_DIR/renku_quicklook-${VERSION}-1-x86_64.hpkg"
+rm -f "$HPKG_PATH"
+"$PACKAGE_TOOL" create -C "$STAGE_DIR" "$HPKG_PATH"
+echo "[OK] Built package: $HPKG_PATH"
+"$PACKAGE_TOOL" list "$HPKG_PATH"
