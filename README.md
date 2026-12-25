@@ -4,7 +4,7 @@ Fast `Space`-bar Quick Look file previewer for **RenkuOS Tracker**, built in Rus
 
 ## Features
 - **Pluggable `QuickLookProvider` Pipeline (bounded, cancellation-safe):**
-  - **Images & RAW/HEIC/JXL/HVIF:** Decodes any format installed in Haiku's `BTranslationRoster` (20+ translators) with automatic downscaling (`<= 1024 px`) and smooth zoom (`50%`–`400%`).
+  - **Images & RAW/HEIC/JXL/HVIF:** Decodes any format installed in Haiku's `BTranslationRoster` (20+ translators across all `BBitmap` color spaces including `B_RGB24` AVIF and `B_RGB24_BIG` RAW/DNG), plus a built-in pure-Rust **HEIC/HEIF** decoder (`heif-oxide` + `rust_h265`, handling iPhone grid tiles, orientation, and Display P3 → sRGB) with automatic downscaling (`<= 1024 px`) and smooth zoom (`50%`–`400%`).
   - **PDF Documents:** Safe page-count inspection, `Page X of N` navigation (`Left`/`Right`), and page rasterization when a PDF translator is installed.
   - **Formatted Markdown (`pulldown-cmark` + `syntect`):** Renders CommonMark + GFM natively (headings, bold/italic/strikethrough/links, inline code pills, nested bullet/numbered/task lists, blockquotes, GFM tables, horizontal rules, and syntax-highlighted fenced code blocks) with a toolbar **Source / Preview** toggle.
   - **Plain Text & Source Code:** Pure-Rust stateful syntax highlighting powered by **`syntect` + `two-face`** (`fancy-regex`, 150+ languages including Rust, C/C++, Zig, Go, Python, TypeScript, SQL, TOML, YAML, Dockerfile, Diff, plus RenkuOS `.rdef`/`.recipe` aliases & shebang detection), rendered in `Noto Sans Mono` with `OneHalfLight` / `OneHalfDark` live theme switching, a strict **64 KiB / 400-line** read cap, and a binary NUL-byte guard.

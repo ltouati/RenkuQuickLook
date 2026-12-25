@@ -193,7 +193,7 @@ fn infer_mime(is_dir: bool, ext: &str) -> String {
         "webp" => "image/webp",
         "avif" => "image/avif",
         "jxl" => "image/jxl",
-        "heic" | "heif" => "image/heic",
+        "heic" | "heif" | "hif" => "image/heic",
         "tif" | "tiff" => "image/tiff",
         "hvif" => "image/x-hvif",
         "raw" | "dng" | "cr2" | "nef" | "arw" => "image/x-raw",
@@ -220,7 +220,7 @@ fn infer_mime(is_dir: bool, ext: &str) -> String {
     .to_string()
 }
 
-/// 1. Image provider (`BTranslationRoster` on RenkuOS + pure-Rust `image` fallback).
+/// 1. Image provider (`BTranslationRoster` on RenkuOS + pure-Rust `heif-oxide` & `image` fallbacks).
 pub struct ImageProvider;
 
 impl ImageProvider {
@@ -229,16 +229,20 @@ impl ImageProvider {
             || matches!(
                 meta.ext.as_str(),
                 "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "avif" | "jxl" | "heic"
-                    | "heif" | "tif" | "tiff" | "psd" | "ico" | "icns" | "hvif" | "qoi" | "ppm"
-                    | "tga" | "sgi" | "pcx" | "raw" | "dng" | "cr2" | "nef" | "arw"
+                    | "heif" | "hif" | "tif" | "tiff" | "psd" | "ico" | "icns" | "hvif" | "qoi"
+                    | "ppm" | "tga" | "sgi" | "pcx" | "raw" | "dng" | "cr2" | "nef" | "arw"
             )
     }
 
-    fn decode_rust_fallback(path: &Path, meta: &FileSummary) -> Option<(DecodedImage, (u32, u32))> {
-        if meta.size_bytes == 0 || meta.size_bytes > MAX_IMAGE_FILE_BYTES {
-            return None;
-        }
-        let img = image::open(path).ok()?;
+    fn is_heic_candidate(meta: &FileSummary) -> bool {
+        matches!(meta.ext.as_str(), "heic" | "heif" | "hif")
+            || matches!(meta.mime_type.as_str(), "image/heic" | "image/heif")
+    }
+
+    fn dynamic_image_to_preview(
+        img: image::DynamicImage,
+        translator_name: String,
+    ) -> Option<(DecodedImage, (u32, u32))> {
         let orig = (img.width(), img.height());
         if orig.0 == 0 || orig.1 == 0 {
             return None;
@@ -260,10 +264,47 @@ impl ImageProvider {
                 width: w,
                 height: h,
                 bgra,
-                translator_name: meta.ext.to_ascii_uppercase(),
+                translator_name,
             },
             orig,
         ))
+    }
+
+    fn decode_heic_fallback(path: &Path, meta: &FileSummary) -> Option<(DecodedImage, (u32, u32))> {
+        if meta.size_bytes == 0 || meta.size_bytes > MAX_IMAGE_FILE_BYTES {
+            return None;
+        }
+        let mut file = File::open(path).ok()?;
+        let mut raw = Vec::with_capacity(meta.size_bytes as usize);
+        file.by_ref()
+            .take(MAX_IMAGE_FILE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .ok()?;
+        if raw.len() as u64 > MAX_IMAGE_FILE_BYTES {
+            return None;
+        }
+
+        let mut limits = heif_oxide::Limits::default();
+        limits.max_pixels = 36_000_000;
+        limits.max_grid_tiles = 256;
+        limits.max_item_payload_bytes = MAX_IMAGE_FILE_BYTES as usize;
+        limits.max_picture_memory_bytes = 256 * 1024 * 1024;
+
+        let decoded = heif_oxide::decode_bytes_with(&raw, &limits).ok()?;
+        let rgba = decoded.to_rgba8();
+        let rgba_img = image::RgbaImage::from_raw(decoded.width, decoded.height, rgba)?;
+        Self::dynamic_image_to_preview(
+            image::DynamicImage::ImageRgba8(rgba_img),
+            "HEIC (heif-oxide)".to_string(),
+        )
+    }
+
+    fn decode_rust_fallback(path: &Path, meta: &FileSummary) -> Option<(DecodedImage, (u32, u32))> {
+        if meta.size_bytes == 0 || meta.size_bytes > MAX_IMAGE_FILE_BYTES {
+            return None;
+        }
+        let img = image::open(path).ok()?;
+        Self::dynamic_image_to_preview(img, meta.ext.to_ascii_uppercase())
     }
 }
 
@@ -279,9 +320,13 @@ impl QuickLookProvider for ImageProvider {
             return None;
         }
         let (decoded, orig_dims) =
-            if let Some(native) = bridge::decode_via_translation_roster(path, MAX_PREVIEW_IMAGE_DIM) {
+            if let Some(native) = bridge::decode_via_translation_roster(path, MAX_PREVIEW_IMAGE_DIM)
+            {
                 let dims = (native.width, native.height);
                 (native, Some(dims))
+            } else if Self::is_heic_candidate(meta) {
+                let (heic_img, dims) = Self::decode_heic_fallback(path, meta)?;
+                (heic_img, Some(dims))
             } else {
                 let (fallback, dims) = Self::decode_rust_fallback(path, meta)?;
                 (fallback, Some(dims))
@@ -988,6 +1033,45 @@ mod tests {
             other => panic!("expected Pdf preview, got {other:?}"),
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn valid_heic_decodes_to_bgra_image_preview_and_corrupt_heic_falls_back() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/flat_red_64.heic");
+        assert!(fixture.exists(), "HEIC fixture missing");
+
+        let engine = QuickLookEngine::default_renku();
+        let cancel = AtomicBool::new(false);
+        let doc = engine.load_preview(&fixture, 0, &cancel).expect("heic preview");
+        match doc.body {
+            PreviewBody::Image { image, original_dims } => {
+                assert_eq!(image.width, 64);
+                assert_eq!(image.height, 64);
+                assert_eq!(original_dims, Some((64, 64)));
+                // Center pixel in BGRA for flat red: B low, G low, R high, A = 255
+                let mid = (32 * 64 + 32) * 4;
+                let (b, g, r, a) = (
+                    image.bgra[mid],
+                    image.bgra[mid + 1],
+                    image.bgra[mid + 2],
+                    image.bgra[mid + 3],
+                );
+                assert!(r > 200 && g < 40 && b < 40 && a == 255,
+                    "expected red BGRA pixel, got B={b} G={g} R={r} A={a}");
+            }
+            other => panic!("expected Image preview for HEIC, got {other:?}"),
+        }
+
+        // Corrupt HEIC must fall back cleanly to Metadata without panicking
+        let dir = std::env::temp_dir().join("renku_ql_corrupt_heic_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("broken.heic");
+        std::fs::write(&bad, b"\x00\x00\x00\x18ftypheicCORRUPT").unwrap();
+        let bad_doc = engine.load_preview(&bad, 0, &cancel).expect("fallback metadata");
+        assert!(matches!(bad_doc.body, PreviewBody::Metadata { .. }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
