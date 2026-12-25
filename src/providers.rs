@@ -10,7 +10,7 @@
 
 use crate::bridge::{self, DecodedImage, MAX_PREVIEW_IMAGE_DIM};
 use crate::format::{format_iec_bytes, format_modified_utc};
-use crate::syntax::{HighlightSpan, Language, highlight_line};
+use crate::syntax::{HighlightSpan, highlight_document, is_known_code_file};
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -39,7 +39,7 @@ pub enum PreviewBody {
         summary_lines: Vec<String>,
     },
     Text {
-        language: Language,
+        language_name: String,
         lines: Vec<Vec<HighlightSpan>>,
         truncated: bool,
         total_lines: usize,
@@ -109,12 +109,18 @@ impl PreviewDocument {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PreviewOptions {
+    pub page: usize,
+    pub dark_mode: bool,
+}
+
 pub trait QuickLookProvider: Send + Sync {
     fn load(
         &self,
         path: &Path,
         meta: &FileSummary,
-        page: usize,
+        opts: PreviewOptions,
         cancel: &AtomicBool,
     ) -> Option<PreviewDocument>;
 }
@@ -256,7 +262,7 @@ impl QuickLookProvider for ImageProvider {
         &self,
         path: &Path,
         meta: &FileSummary,
-        _page: usize,
+        _opts: PreviewOptions,
         cancel: &AtomicBool,
     ) -> Option<PreviewDocument> {
         if meta.is_dir || !Self::is_image_candidate(meta) || cancel.load(Ordering::Relaxed) {
@@ -343,14 +349,14 @@ impl QuickLookProvider for PdfProvider {
         &self,
         path: &Path,
         meta: &FileSummary,
-        page: usize,
+        opts: PreviewOptions,
         cancel: &AtomicBool,
     ) -> Option<PreviewDocument> {
         if meta.is_dir || !Self::is_pdf(path, meta) || cancel.load(Ordering::Relaxed) {
             return None;
         }
         let total_pages = Self::estimate_page_count(path);
-        let clamped_page = page.min(total_pages.saturating_sub(1));
+        let clamped_page = opts.page.min(total_pages.saturating_sub(1));
         let rendered = bridge::decode_via_translation_roster(path, MAX_PREVIEW_IMAGE_DIM);
         let format_label = rendered
             .as_ref()
@@ -436,7 +442,7 @@ impl QuickLookProvider for MediaProvider {
         &self,
         path: &Path,
         meta: &FileSummary,
-        _page: usize,
+        _opts: PreviewOptions,
         cancel: &AtomicBool,
     ) -> Option<PreviewDocument> {
         if meta.is_dir || !Self::is_media(meta) || cancel.load(Ordering::Relaxed) {
@@ -474,22 +480,12 @@ impl QuickLookProvider for TextMarkdownProvider {
         &self,
         path: &Path,
         meta: &FileSummary,
-        _page: usize,
+        opts: PreviewOptions,
         cancel: &AtomicBool,
     ) -> Option<PreviewDocument> {
         if meta.is_dir || cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let lang = Language::from_extension(&meta.ext);
-        let looks_text = lang != Language::Plain
-            || meta.mime_type.starts_with("text/")
-            || matches!(
-                meta.ext.as_str(),
-                "txt" | "log" | "catkeys" | "csv" | "xml" | "html" | "css" | "js" | "ts"
-            )
-            || meta.file_name.eq_ignore_ascii_case("Jamfile")
-            || meta.file_name.eq_ignore_ascii_case("README")
-            || meta.file_name.eq_ignore_ascii_case("LICENSE");
 
         let mut file = File::open(path).ok()?;
         let mut raw = Vec::with_capacity((meta.size_bytes as usize).min(MAX_TEXT_PREVIEW_BYTES + 1));
@@ -503,6 +499,18 @@ impl QuickLookProvider for TextMarkdownProvider {
         if raw[..probe_len].contains(&0) {
             return None;
         }
+
+        let first_line = std::str::from_utf8(&raw[..probe_len])
+            .ok()
+            .and_then(|s| s.lines().next())
+            .unwrap_or("");
+        let looks_text = is_known_code_file(path, first_line)
+            || meta.mime_type.starts_with("text/")
+            || matches!(meta.ext.as_str(), "txt" | "log" | "catkeys" | "csv")
+            || meta.file_name.eq_ignore_ascii_case("Jamfile")
+            || meta.file_name.eq_ignore_ascii_case("README")
+            || meta.file_name.eq_ignore_ascii_case("LICENSE");
+
         if !looks_text {
             // Heuristic for extensionless files: allow only if >= 90% printable UTF-8.
             let sample = std::str::from_utf8(&raw[..probe_len]).ok()?;
@@ -519,33 +527,26 @@ impl QuickLookProvider for TextMarkdownProvider {
         if truncated {
             raw.truncate(MAX_TEXT_PREVIEW_BYTES);
         }
-        let content = String::from_utf8_lossy(&raw);
-        let mut lines = Vec::new();
-        let mut total_lines = 0usize;
-        for line in content.lines() {
-            if cancel.load(Ordering::Relaxed) {
-                return None;
-            }
-            total_lines += 1;
-            if lines.len() < MAX_TEXT_PREVIEW_LINES {
-                lines.push(highlight_line(line, lang));
-            }
+        if cancel.load(Ordering::Relaxed) {
+            return None;
         }
+        let content = String::from_utf8_lossy(&raw);
+        let highlighted = highlight_document(path, &content, MAX_TEXT_PREVIEW_LINES, opts.dark_mode);
 
         Some(PreviewDocument {
             path: path.to_path_buf(),
             file_name: meta.file_name.clone(),
             kind_key: "File",
-            format_label: lang.display_name().to_string(),
+            format_label: highlighted.language_name.clone(),
             size_bytes: meta.size_bytes,
             size_label: meta.size_label.clone(),
             modified_label: meta.modified_label.clone(),
             mime_type: meta.mime_type.clone(),
             body: PreviewBody::Text {
-                language: lang,
-                lines,
-                truncated: truncated || total_lines > MAX_TEXT_PREVIEW_LINES,
-                total_lines,
+                language_name: highlighted.language_name,
+                lines: highlighted.lines,
+                truncated: truncated || highlighted.total_lines > MAX_TEXT_PREVIEW_LINES,
+                total_lines: highlighted.total_lines,
             },
         })
     }
@@ -559,7 +560,7 @@ impl QuickLookProvider for FolderAndMetadataProvider {
         &self,
         path: &Path,
         meta: &FileSummary,
-        _page: usize,
+        _opts: PreviewOptions,
         cancel: &AtomicBool,
     ) -> Option<PreviewDocument> {
         if cancel.load(Ordering::Relaxed) {
@@ -669,6 +670,22 @@ impl QuickLookEngine {
         page: usize,
         cancel: &AtomicBool,
     ) -> Option<PreviewDocument> {
+        self.load_preview_with_options(
+            path,
+            PreviewOptions {
+                page,
+                dark_mode: false,
+            },
+            cancel,
+        )
+    }
+
+    pub fn load_preview_with_options(
+        &self,
+        path: &Path,
+        opts: PreviewOptions,
+        cancel: &AtomicBool,
+    ) -> Option<PreviewDocument> {
         if cancel.load(Ordering::Relaxed) {
             return None;
         }
@@ -677,7 +694,7 @@ impl QuickLookEngine {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
-            if let Some(doc) = provider.load(path, &meta, page, cancel) {
+            if let Some(doc) = provider.load(path, &meta, opts, cancel) {
                 return Some(doc);
             }
         }
@@ -705,12 +722,12 @@ mod tests {
         let doc = engine.load_preview(&big_rs, 0, &cancel).expect("text preview");
         match doc.body {
             PreviewBody::Text {
-                language,
+                language_name,
                 lines,
                 truncated,
                 ..
             } => {
-                assert_eq!(language, Language::Rust);
+                assert_eq!(language_name, "Rust");
                 assert!(truncated);
                 assert!(lines.len() <= MAX_TEXT_PREVIEW_LINES);
                 assert!(!lines[0].is_empty());

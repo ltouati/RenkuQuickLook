@@ -64,10 +64,39 @@ extract_first_path(const BMessage* msg, std::string& outPath)
 	entry_ref ref;
 	if (msg->FindRef("refs", &ref) == B_OK) {
 		BEntry entry(&ref, true);
+		if (entry.InitCheck() != B_OK)
+			entry.SetTo(&ref, false);
 		BPath path;
 		if (entry.InitCheck() == B_OK && entry.GetPath(&path) == B_OK
 			&& path.Path() != nullptr) {
 			outPath = path.Path();
+			return true;
+		}
+	}
+	int32 argc = 0;
+	if (msg->what == B_ARGV_RECEIVED && msg->FindInt32("argc", &argc) == B_OK
+		&& argc > 1) {
+		const char* cwd = nullptr;
+		msg->FindString("cwd", &cwd);
+		for (int32 i = 1; i < argc; ++i) {
+			const char* arg = nullptr;
+			if (msg->FindString("argv", i, &arg) != B_OK || arg == nullptr
+				|| arg[0] == '\0') {
+				continue;
+			}
+			if (std::strcmp(arg, "--locale") == 0
+				|| std::strcmp(arg, "--page") == 0
+				|| std::strcmp(arg, "--headless-frames") == 0) {
+				++i;
+				continue;
+			}
+			if (arg[0] == '-')
+				continue;
+			if (arg[0] == '/' || cwd == nullptr || cwd[0] == '\0') {
+				outPath = arg;
+			} else {
+				outPath = std::string(cwd) + "/" + arg;
+			}
 			return true;
 		}
 	}
@@ -91,7 +120,8 @@ public:
 		if (message->what == kMsgQuickLookToggle) {
 			kind = 1;
 		} else if (message->what == kMsgQuickLookUpdate
-			|| message->what == B_REFS_RECEIVED) {
+			|| message->what == B_REFS_RECEIVED
+			|| message->what == B_ARGV_RECEIVED) {
 			kind = 2;
 		} else {
 			return B_DISPATCH_MESSAGE;

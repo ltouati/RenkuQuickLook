@@ -19,8 +19,7 @@ use renku_kit::{
 use renku_quicklook::bridge::{DecodedImage, TrackerIpcEvent, TrackerIpcGuard};
 use renku_quicklook::format::{SiblingList, step_zoom};
 use renku_quicklook::i18n::Catalog;
-use renku_quicklook::providers::{PreviewBody, PreviewDocument, QuickLookEngine};
-use renku_quicklook::syntax::TokenKind;
+use renku_quicklook::providers::{PreviewBody, PreviewDocument, PreviewOptions, QuickLookEngine};
 use smallvec::smallvec;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -55,7 +54,17 @@ impl QuickLookView {
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe_window_appearance(window, |this, _win, cx| {
+            let was_dark = this.theme.is_dark();
             this.theme = HaikuTheme::from_system();
+            if this.theme.is_dark() != was_dark
+                && matches!(
+                    this.document.as_ref().map(|d| &d.body),
+                    Some(PreviewBody::Text { .. })
+                )
+            {
+                let cur = this.siblings.current_path().to_path_buf();
+                this.load_path(&cur, this.pdf_page);
+            }
             cx.notify();
         })
         .detach();
@@ -92,7 +101,14 @@ impl QuickLookView {
         self.pdf_page = page;
         self.scrollbar.offset = 0;
 
-        let doc = self.engine.load_preview(path, page, &self.cancel_flag);
+        let doc = self.engine.load_preview_with_options(
+            path,
+            PreviewOptions {
+                page,
+                dark_mode: self.theme.is_dark(),
+            },
+            &self.cancel_flag,
+        );
         self.rendered_image = doc.as_ref().and_then(|d| match &d.body {
             PreviewBody::Image { image, .. } => decoded_to_render_image(image),
             PreviewBody::Pdf { rendered: Some(img), .. } => decoded_to_render_image(img),
@@ -244,30 +260,6 @@ impl QuickLookView {
         if self.scrollbar.is_dragging() {
             self.scrollbar.end_drag();
             cx.notify();
-        }
-    }
-
-    fn token_color(&self, kind: TokenKind) -> u32 {
-        if self.theme.is_dark() {
-            match kind {
-                TokenKind::Normal => self.theme.doc_text,
-                TokenKind::Heading => 0x7cb7ff,
-                TokenKind::Keyword => 0xc792ea,
-                TokenKind::StringLit => 0xa3d977,
-                TokenKind::Comment => 0x8a94a0,
-                TokenKind::Number => 0xf7b267,
-                TokenKind::Bullet => 0x7cb7ff,
-            }
-        } else {
-            match kind {
-                TokenKind::Normal => self.theme.doc_text,
-                TokenKind::Heading => 0x1b4b82,
-                TokenKind::Keyword => 0x7a288a,
-                TokenKind::StringLit => 0x1f6b2e,
-                TokenKind::Comment => 0x6a737d,
-                TokenKind::Number => 0xb35300,
-                TokenKind::Bullet => 0x336698,
-            }
         }
     }
 
@@ -433,6 +425,7 @@ impl QuickLookView {
                 let mut col = div()
                     .size_full()
                     .bg(rgb(self.theme.doc_bg))
+                    .font_family("Noto Sans Mono")
                     .px(px(14.0))
                     .py(px(10.0))
                     .flex()
@@ -452,11 +445,14 @@ impl QuickLookView {
                         .overflow_hidden()
                         .child(
                             div()
-                                .w(px(40.0))
+                                .w(px(44.0))
                                 .pr(px(10.0))
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_right()
                                 .text_size(px(m.sub_font))
                                 .text_color(rgb(gutter_fg))
-                                .child(format!("{line_no:>4}")),
+                                .child(format!("{line_no}")),
                         );
                     let mut text_row = div()
                         .flex_1()
@@ -465,13 +461,17 @@ impl QuickLookView {
                         .items_center()
                         .overflow_hidden();
                     for span in spans {
-                        text_row = text_row.child(
-                            div()
-                                .whitespace_nowrap()
-                                .text_size(px(m.plain_font))
-                                .text_color(rgb(self.token_color(span.kind)))
-                                .child(span.text.clone()),
-                        );
+                        let mut el = div()
+                            .whitespace_nowrap()
+                            .text_size(px(m.plain_font))
+                            .text_color(rgb(span.fg_rgb));
+                        if span.bold {
+                            el = el.font_weight(gpui::FontWeight::BOLD);
+                        }
+                        if span.italic {
+                            el = el.italic();
+                        }
+                        text_row = text_row.child(el.child(span.text.clone()));
                     }
                     row = row.child(text_row);
                     col = col.child(row);

@@ -1,257 +1,330 @@
 // Copyright 2026, RenkuOS Contributors.
 // SPDX-License-Identifier: MIT
 
-//! Zero-dependency lightweight syntax & Markdown highlighter for Quick Look.
+//! Syntax highlighting engine powered by pure-Rust `syntect` + `two-face`
+//! (`fancy-regex`, 150+ languages, stateful multi-line highlighting, Light/Dark themes).
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Language {
-    Plain,
-    Markdown,
-    Rust,
-    Cxx,
-    Python,
-    Shell,
-    Json,
-    Toml,
-}
+use std::path::Path;
+use std::sync::OnceLock;
+use syntect::easy::HighlightLines;
+use syntect::highlighting::{Color, FontStyle, Theme};
+use syntect::parsing::{SyntaxReference, SyntaxSet};
+use syntect::util::LinesWithEndings;
+use two_face::theme::{EmbeddedLazyThemeSet, EmbeddedThemeName};
 
-impl Language {
-    pub fn from_extension(ext: &str) -> Self {
-        match ext.to_ascii_lowercase().as_str() {
-            "md" | "markdown" => Self::Markdown,
-            "rs" => Self::Rust,
-            "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "rdef" => Self::Cxx,
-            "py" => Self::Python,
-            "sh" | "bash" | "zsh" | "recipe" => Self::Shell,
-            "json" => Self::Json,
-            "toml" | "ini" | "conf" | "yaml" | "yml" => Self::Toml,
-            _ => Self::Plain,
-        }
-    }
-
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Plain => "Plain Text",
-            Self::Markdown => "Markdown",
-            Self::Rust => "Rust",
-            Self::Cxx => "C / C++",
-            Self::Python => "Python",
-            Self::Shell => "Shell Script",
-            Self::Json => "JSON",
-            Self::Toml => "Config",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TokenKind {
-    Normal,
-    Heading,
-    Keyword,
-    StringLit,
-    Comment,
-    Number,
-    Bullet,
-}
+static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+static THEME_SET: OnceLock<EmbeddedLazyThemeSet> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HighlightSpan {
     pub text: String,
-    pub kind: TokenKind,
+    pub fg_rgb: u32,
+    pub bold: bool,
+    pub italic: bool,
 }
 
-/// Highlights a single line into semantic `HighlightSpan` runs.
-pub fn highlight_line(line: &str, lang: Language) -> Vec<HighlightSpan> {
-    if line.is_empty() {
-        return Vec::new();
-    }
-    let trimmed = line.trim_start();
-    match lang {
-        Language::Markdown => {
-            if trimmed.starts_with('#') {
-                return vec![HighlightSpan {
-                    text: line.to_string(),
-                    kind: TokenKind::Heading,
-                }];
-            }
-            if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("> ") {
-                let lead_len = line.len() - trimmed.len() + 2;
-                return vec![
-                    HighlightSpan {
-                        text: line[..lead_len].to_string(),
-                        kind: TokenKind::Bullet,
-                    },
-                    HighlightSpan {
-                        text: line[lead_len..].to_string(),
-                        kind: TokenKind::Normal,
-                    },
-                ];
-            }
-            if trimmed.starts_with("```") {
-                return vec![HighlightSpan {
-                    text: line.to_string(),
-                    kind: TokenKind::Comment,
-                }];
-            }
-            vec![HighlightSpan {
-                text: line.to_string(),
-                kind: TokenKind::Normal,
-            }]
-        }
-        Language::Plain => vec![HighlightSpan {
-            text: line.to_string(),
-            kind: TokenKind::Normal,
-        }],
-        _ => tokenize_code_line(line, lang),
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightedDocument {
+    pub language_name: String,
+    pub lines: Vec<Vec<HighlightSpan>>,
+    pub total_lines: usize,
+}
+
+fn syntax_set() -> &'static SyntaxSet {
+    SYNTAX_SET.get_or_init(two_face::syntax::extra_newlines)
+}
+
+fn theme_for_mode(is_dark: bool) -> &'static Theme {
+    let themes = THEME_SET.get_or_init(two_face::theme::extra);
+    if is_dark {
+        themes.get(EmbeddedThemeName::OneHalfDark)
+    } else {
+        themes.get(EmbeddedThemeName::OneHalfLight)
     }
 }
 
-fn is_keyword(word: &str, lang: Language) -> bool {
-    match lang {
-        Language::Rust => matches!(
-            word,
-            "fn" | "let" | "mut" | "pub" | "struct" | "enum" | "impl" | "trait" | "for" | "in"
-                | "while" | "loop" | "if" | "else" | "match" | "return" | "use" | "mod" | "const"
-                | "static" | "where" | "async" | "await" | "true" | "false" | "Self" | "self"
-        ),
-        Language::Cxx => matches!(
-            word,
-            "int" | "void" | "char" | "bool" | "float" | "double" | "uint8_t" | "uint32_t"
-                | "int32_t" | "size_t" | "class" | "struct" | "enum" | "namespace" | "public"
-                | "private" | "protected" | "virtual" | "override" | "const" | "static" | "return"
-                | "if" | "else" | "for" | "while" | "switch" | "case" | "break" | "nullptr"
-                | "true" | "false" | "resource"
-        ),
-        Language::Python => matches!(
-            word,
-            "def" | "class" | "import" | "from" | "as" | "if" | "elif" | "else" | "for" | "in"
-                | "while" | "return" | "with" | "try" | "except" | "True" | "False" | "None"
-        ),
-        Language::Shell => matches!(
-            word,
-            "if" | "then" | "else" | "elif" | "fi" | "for" | "in" | "do" | "done" | "case"
-                | "esac" | "while" | "function" | "export" | "local" | "exit" | "return"
-        ),
-        Language::Json | Language::Toml => matches!(word, "true" | "false" | "null"),
-        _ => false,
-    }
+/// Number of embedded language grammars bundled from `two-face` (`bat`).
+pub fn supported_language_count() -> usize {
+    syntax_set().syntaxes().len()
 }
 
-fn tokenize_code_line(line: &str, lang: Language) -> Vec<HighlightSpan> {
-    let mut spans = Vec::new();
-    let bytes = line.as_bytes();
-    let mut i = 0;
+fn resolve_syntax(path: &Path, first_line: &str) -> &'static SyntaxReference {
+    let ss = syntax_set();
 
-    let hash_comment = matches!(lang, Language::Python | Language::Shell | Language::Toml);
-    let slash_comment = matches!(lang, Language::Rust | Language::Cxx);
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        // Line comments
-        if (hash_comment && b == b'#')
-            || (slash_comment && b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/')
+    // 1. RenkuOS / Haiku-specific file type aliases.
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        let alias = match lower.as_str() {
+            "rdef" => Some("cpp"),
+            "recipe" => Some("sh"),
+            _ => None,
+        };
+        if let Some(mapped) = alias
+            && let Some(syn) = ss.find_syntax_by_extension(mapped)
         {
-            spans.push(HighlightSpan {
-                text: line[i..].to_string(),
-                kind: TokenKind::Comment,
-            });
-            break;
+            return syn;
         }
-        // Quoted strings
-        if b == b'"' || (b == b'\'' && !matches!(lang, Language::Rust)) {
-            let quote = b;
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == quote {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            spans.push(HighlightSpan {
-                text: line[start..i].to_string(),
-                kind: TokenKind::StringLit,
-            });
-            continue;
-        }
-        // Identifiers & keywords
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let word = &line[start..i];
-            let kind = if is_keyword(word, lang) {
-                TokenKind::Keyword
-            } else {
-                TokenKind::Normal
-            };
-            spans.push(HighlightSpan {
-                text: word.to_string(),
-                kind,
-            });
-            continue;
-        }
-        // Numbers
-        if b.is_ascii_digit() {
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_hexdigit() || matches!(bytes[i], b'x' | b'X' | b'.' | b'_'))
-            {
-                i += 1;
-            }
-            spans.push(HighlightSpan {
-                text: line[start..i].to_string(),
-                kind: TokenKind::Number,
-            });
-            continue;
-        }
-        // Other single UTF-8 character
-        let ch = line[i..].chars().next().unwrap_or(' ');
-        let next = i + ch.len_utf8();
-        if let Some(last) = spans.last_mut()
-            && last.kind == TokenKind::Normal
-        {
-            last.text.push_str(&line[i..next]);
-        } else {
-            spans.push(HighlightSpan {
-                text: line[i..next].to_string(),
-                kind: TokenKind::Normal,
-            });
-        }
-        i = next;
     }
-    spans
+
+    // 2. Exact filename match (e.g. Dockerfile, Makefile, CMakeLists.txt, .gitignore).
+    if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+        if let Some(syn) = ss.find_syntax_by_extension(file_name) {
+            return syn;
+        }
+        if file_name.eq_ignore_ascii_case("Jamfile")
+            && let Some(syn) = ss.find_syntax_by_name("Makefile")
+        {
+            return syn;
+        }
+    }
+
+    // 3. Extension match (exact, then lowercased).
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if let Some(syn) = ss.find_syntax_by_extension(ext) {
+            return syn;
+        }
+        let lower = ext.to_ascii_lowercase();
+        if let Some(syn) = ss.find_syntax_by_extension(&lower) {
+            return syn;
+        }
+    }
+
+    // 4. First-line / shebang detection (e.g. `#!/usr/bin/env python3`, `<?xml`).
+    if !first_line.is_empty()
+        && let Some(syn) = ss.find_syntax_by_first_line(first_line)
+    {
+        return syn;
+    }
+
+    ss.find_syntax_plain_text()
+}
+
+/// Returns `true` if `path` or `first_line` matches any known non-Plain-Text grammar.
+pub fn is_known_code_file(path: &Path, first_line: &str) -> bool {
+    resolve_syntax(path, first_line).name != "Plain Text"
+}
+
+fn color_to_rgb24(c: Color) -> u32 {
+    (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b)
+}
+
+fn default_fg_rgb(theme: &Theme, is_dark: bool) -> u32 {
+    theme
+        .settings
+        .foreground
+        .map(color_to_rgb24)
+        .unwrap_or(if is_dark { 0xdcdfe4 } else { 0x1e1e1e })
+}
+
+fn normalize_display_text(piece: &str) -> String {
+    let trimmed = piece.trim_end_matches(['\r', '\n']);
+    if trimmed.contains('\t') {
+        trimmed.replace('\t', "    ")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Highlights up to `max_lines` of `content` with persistent multi-line grammar state.
+pub fn highlight_document(
+    path: &Path,
+    content: &str,
+    max_lines: usize,
+    is_dark: bool,
+) -> HighlightedDocument {
+    let first_line = content.lines().next().unwrap_or("");
+    let ss = syntax_set();
+    let syntax = resolve_syntax(path, first_line);
+    let theme = theme_for_mode(is_dark);
+    let fallback_fg = default_fg_rgb(theme, is_dark);
+
+    let mut highlighter = HighlightLines::new(syntax, theme);
+    let mut lines = Vec::new();
+    let mut total_lines = 0usize;
+
+    for raw_line in LinesWithEndings::from(content) {
+        total_lines += 1;
+        if lines.len() >= max_lines {
+            continue;
+        }
+        let mut row_spans: Vec<HighlightSpan> = Vec::new();
+        match highlighter.highlight_line(raw_line, ss) {
+            Ok(ranges) => {
+                for (style, piece) in ranges {
+                    let text = normalize_display_text(piece);
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let fg_rgb = color_to_rgb24(style.foreground);
+                    let bold = style.font_style.contains(FontStyle::BOLD);
+                    let italic = style.font_style.contains(FontStyle::ITALIC);
+                    if let Some(last) = row_spans.last_mut()
+                        && last.fg_rgb == fg_rgb
+                        && last.bold == bold
+                        && last.italic == italic
+                    {
+                        last.text.push_str(&text);
+                    } else {
+                        row_spans.push(HighlightSpan {
+                            text,
+                            fg_rgb,
+                            bold,
+                            italic,
+                        });
+                    }
+                }
+            }
+            Err(_) => {
+                let text = normalize_display_text(raw_line);
+                if !text.is_empty() {
+                    row_spans.push(HighlightSpan {
+                        text,
+                        fg_rgb: fallback_fg,
+                        bold: false,
+                        italic: false,
+                    });
+                }
+            }
+        }
+        lines.push(row_spans);
+    }
+
+    HighlightedDocument {
+        language_name: syntax.name.clone(),
+        lines,
+        total_lines,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
-    #[test]
-    fn highlights_rust_keywords_strings_numbers_and_comments() {
-        let spans = highlight_line("let count = 42; // answer", Language::Rust);
-        assert!(spans.iter().any(|s| s.text == "let" && s.kind == TokenKind::Keyword));
-        assert!(spans.iter().any(|s| s.text == "42" && s.kind == TokenKind::Number));
-        assert!(spans.iter().any(|s| s.text == "// answer" && s.kind == TokenKind::Comment));
-
-        let str_spans = highlight_line("const S: &str = \"hello \\\"world\\\"\";", Language::Rust);
-        assert!(str_spans.iter().any(|s| s.kind == TokenKind::StringLit));
+    fn rgb_luma(c: u32) -> u32 {
+        let r = (c >> 16) & 0xFF;
+        let g = (c >> 8) & 0xFF;
+        let b = c & 0xFF;
+        (r * 299 + g * 587 + b * 114) / 1000
     }
 
     #[test]
-    fn highlights_markdown_headings_and_bullets() {
-        let h = highlight_line("## Quick Look", Language::Markdown);
-        assert_eq!(h.len(), 1);
-        assert_eq!(h[0].kind, TokenKind::Heading);
+    fn loads_full_two_face_language_bundle() {
+        assert!(
+            supported_language_count() >= 100,
+            "expected >= 100 syntaxes from two-face, got {}",
+            supported_language_count()
+        );
+    }
 
-        let b = highlight_line("  - Fast preview", Language::Markdown);
-        assert_eq!(b[0].kind, TokenKind::Bullet);
-        assert_eq!(b[1].text, "Fast preview");
+    #[test]
+    fn highlights_rust_with_multiline_comment_state() {
+        let src = "/* multi-line\n   block comment */\nfn answer() -> u32 {\n    let x = \"hello\";\n    42\n}\n";
+        let doc = highlight_document(Path::new("demo.rs"), src, 100, false);
+        assert_eq!(doc.language_name, "Rust");
+        assert_eq!(doc.total_lines, 6);
+        assert_eq!(doc.lines.len(), 6);
+
+        // Multi-line comment state persists from line 0 onto line 1
+        let line0_fg = doc.lines[0].first().expect("line 0 span").fg_rgb;
+        let line1_fg = doc.lines[1].first().expect("line 1 span").fg_rgb;
+        assert_eq!(line0_fg, line1_fg, "block comment color must persist across lines");
+
+        // Rust code line has multiple distinct colors (keyword, ident, type, etc.)
+        let colors: HashSet<u32> = doc.lines[2..5]
+            .iter()
+            .flat_map(|l| l.iter().map(|s| s.fg_rgb))
+            .collect();
+        assert!(colors.len() >= 3, "expected >= 3 syntax colors in Rust snippet, got {:?}", colors);
+    }
+
+    #[test]
+    fn detects_diverse_languages_by_extension_filename_and_shebang() {
+        let cases = [
+            ("main.rs", "fn main() {}", "Rust"),
+            ("bridge.cpp", "int main() { return 0; }", "C++"),
+            ("app.ts", "const x: number = 1;", "TypeScript"),
+            ("script.py", "def f(x): return x", "Python"),
+            ("server.go", "package main", "Go"),
+            ("Cargo.toml", "[package]\nname = \"a\"", "TOML"),
+            ("data.json", "{\"ok\": true}", "JSON"),
+            ("ci.yml", "name: CI", "YAML"),
+            ("query.sql", "SELECT 1;", "SQL"),
+            ("index.html", "<html></html>", "HTML"),
+            ("style.css", "body { color: red; }", "CSS"),
+            ("build.sh", "echo hi", "Bash"),
+            ("README.md", "# Title", "Markdown"),
+            ("Dockerfile", "FROM alpine:3.20", "Dockerfile"),
+            ("Makefile", "all:\n\techo ok", "Makefile"),
+            // RenkuOS / Haiku specific aliases
+            ("App.rdef", "resource app_signature \"x\";", "C++"),
+            ("rust_bin-1.99.0.recipe", "SUMMARY=\"Rust\"", "Bash"),
+            // Extensionless shebang detection
+            ("run_tool", "#!/usr/bin/env python3\nprint(1)", "Python"),
+        ];
+        for (name, sample, expected_substr) in cases {
+            let first_line = sample.lines().next().unwrap_or("");
+            assert!(
+                is_known_code_file(Path::new(name), first_line),
+                "expected {name} to be recognized as code"
+            );
+            let doc = highlight_document(Path::new(name), sample, 50, false);
+            assert!(
+                doc.language_name
+                    .to_ascii_lowercase()
+                    .contains(&expected_substr.to_ascii_lowercase()),
+                "for {name}: expected language containing {expected_substr:?}, got {:?}",
+                doc.language_name
+            );
+        }
+    }
+
+    #[test]
+    fn light_and_dark_themes_produce_contrasting_palettes() {
+        let src = "pub fn greet(name: &str) -> String { format!(\"hi {name}\") }\n";
+        let light = highlight_document(Path::new("greet.rs"), src, 50, false);
+        let dark = highlight_document(Path::new("greet.rs"), src, 50, true);
+
+        let avg_luma = |doc: &HighlightedDocument| -> u32 {
+            let mut sum = 0u32;
+            let mut n = 0u32;
+            for span in &doc.lines[0] {
+                if !span.text.trim().is_empty() {
+                    sum += rgb_luma(span.fg_rgb);
+                    n += 1;
+                }
+            }
+            sum / n.max(1)
+        };
+        assert!(
+            avg_luma(&dark) > avg_luma(&light) + 40,
+            "dark theme text ({}) should be significantly brighter than light theme text ({})",
+            avg_luma(&dark),
+            avg_luma(&light)
+        );
+    }
+
+    #[test]
+    fn expands_tabs_strips_newlines_and_respects_max_lines_cap() {
+        let src = "line0\r\n\tindented\nline2\nline3\nline4\n";
+        let doc = highlight_document(Path::new("notes.txt"), src, 3, false);
+        assert_eq!(doc.total_lines, 5);
+        assert_eq!(doc.lines.len(), 3);
+        let joined0: String = doc.lines[0].iter().map(|s| s.text.as_str()).collect();
+        let joined1: String = doc.lines[1].iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(joined0, "line0");
+        assert_eq!(joined1, "    indented");
+    }
+
+    #[test]
+    fn markdown_fenced_code_block_highlights_embedded_code() {
+        let md = "# Heading\n\n```rust\nlet x = 42;\n```\n";
+        let doc = highlight_document(Path::new("doc.md"), md, 50, false);
+        assert!(doc.language_name.contains("Markdown"));
+        let code_colors: HashSet<u32> = doc.lines[3].iter().map(|s| s.fg_rgb).collect();
+        assert!(
+            code_colors.len() >= 2,
+            "embedded Rust inside Markdown fence should highlight with >= 2 colors"
+        );
     }
 }
