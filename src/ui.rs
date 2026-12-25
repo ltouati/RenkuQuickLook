@@ -22,6 +22,7 @@ use renku_kit::{
 };
 use renku_quicklook::bridge::{
     DecodedImage, TrackerIpcEvent, TrackerIpcGuard, TrackerSelectionEchoFilter, select_in_tracker,
+    wait_for_tracker_ipc,
 };
 use renku_quicklook::format::{SiblingList, step_zoom};
 use renku_quicklook::i18n::Catalog;
@@ -32,10 +33,89 @@ use renku_quicklook::media::{
 use renku_quicklook::providers::{PreviewBody, PreviewDocument, PreviewOptions, QuickLookEngine};
 use renku_quicklook::syntax::HighlightSpan;
 use smallvec::smallvec;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
+
+/// Maximum GPU-resident `RenderImage` handles retained across page/file switches.
+/// Kept <= 3 so it fits cleanly inside `RenkuAtlas`'s 4 polychrome pages with
+/// 1 spare page for flicker-free transitions.
+const MAX_RESIDENT_GPU_IMAGES: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenderImageCacheKey {
+    path: PathBuf,
+    size_bytes: u64,
+    modified: Option<SystemTime>,
+    page: usize,
+}
+
+impl RenderImageCacheKey {
+    fn from_path(path: &Path, size_bytes: u64, page: usize) -> Self {
+        let modified = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        Self {
+            path: path.to_path_buf(),
+            size_bytes,
+            modified,
+            page,
+        }
+    }
+}
+
+/// Bounded MRU cache for GPU-uploaded image handles (returns evicted LRU entry
+/// so the caller can invoke `window.drop_image()` to reclaim atlas space).
+struct BoundedImageCache<V: Clone> {
+    capacity: usize,
+    entries: VecDeque<(RenderImageCacheKey, V)>,
+}
+
+impl<V: Clone> BoundedImageCache<V> {
+    fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            entries: VecDeque::with_capacity(cap),
+        }
+    }
+
+    fn get(&mut self, key: &RenderImageCacheKey) -> Option<V> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        let (k, v) = self.entries.remove(pos)?;
+        let out = v.clone();
+        self.entries.push_front((k, v));
+        Some(out)
+    }
+
+    fn insert(&mut self, key: RenderImageCacheKey, value: V) -> Option<V> {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == &key)
+            && let Some((_, old)) = self.entries.remove(pos)
+        {
+            self.entries.push_front((key, value));
+            return Some(old);
+        }
+        let evicted = if self.entries.len() >= self.capacity {
+            self.entries.pop_back().map(|(_, v)| v)
+        } else {
+            None
+        };
+        self.entries.push_front((key, value));
+        evicted
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Only request continuous 60 Hz animation frames during live audio/video playback;
+/// static previews (PDF, image, text, markdown, folder, metadata) render purely on demand.
+fn should_request_animation_frame(is_media: bool, is_playing: bool) -> bool {
+    is_media && is_playing
+}
 
 pub struct QuickLookView {
     engine: QuickLookEngine,
@@ -43,8 +123,9 @@ pub struct QuickLookView {
     theme: HaikuTheme,
     icons: IconCache,
     siblings: SiblingList,
-    document: Option<PreviewDocument>,
+    document: Option<Arc<PreviewDocument>>,
     rendered_image: Option<Arc<RenderImage>>,
+    image_cache: BoundedImageCache<Arc<RenderImage>>,
     stale_images: Vec<Arc<RenderImage>>,
     zoom_percent: u32,
     pdf_page: usize,
@@ -52,6 +133,7 @@ pub struct QuickLookView {
     last_track_travel: f32,
     focus_handle: FocusHandle,
     cancel_flag: Arc<AtomicBool>,
+    ipc_stop: Arc<AtomicBool>,
     ipc: TrackerIpcGuard,
     echo_filter: TrackerSelectionEchoFilter,
     applied_title: String,
@@ -93,7 +175,42 @@ impl QuickLookView {
 
         let siblings = SiblingList::from_path(&initial_path);
         let engine = QuickLookEngine::default_renku();
+        let ipc_stop = Arc::new(AtomicBool::new(false));
         let ipc = TrackerIpcGuard::install();
+
+        // Event-driven Tracker IPC wakeup thread (0% CPU when idle; wakes GPUI
+        // immediately whenever Tracker sends 'qltg', 'qlup', or B_REFS_RECEIVED).
+        if cfg!(target_os = "haiku") && auto_play_media {
+            let (tx, rx) = async_channel::bounded::<()>(1);
+            let stop = Arc::clone(&ipc_stop);
+            let _ = std::thread::Builder::new()
+                .name("ql-ipc-wait".into())
+                .spawn(move || {
+                    while !stop.load(Ordering::Acquire) {
+                        let woke = wait_for_tracker_ipc(250);
+                        if woke < 0 {
+                            break;
+                        }
+                        if woke > 0 {
+                            let _ = tx.try_send(());
+                        }
+                    }
+                });
+            cx.spawn(async move |this, cx| {
+                while rx.recv().await.is_ok() {
+                    let alive = this
+                        .update(cx, |view, cx| {
+                            view.poll_tracker_ipc(cx);
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
         let mut view = Self {
             engine,
             catalog,
@@ -102,6 +219,7 @@ impl QuickLookView {
             siblings,
             document: None,
             rendered_image: None,
+            image_cache: BoundedImageCache::new(MAX_RESIDENT_GPU_IMAGES),
             stale_images: Vec::new(),
             zoom_percent: 100,
             pdf_page: initial_page,
@@ -109,6 +227,7 @@ impl QuickLookView {
             last_track_travel: 240.0,
             focus_handle: cx.focus_handle(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            ipc_stop,
             ipc,
             echo_filter: TrackerSelectionEchoFilter::default(),
             applied_title: String::new(),
@@ -149,13 +268,25 @@ impl QuickLookView {
             },
             &self.cancel_flag,
         );
-        if let Some(old) = self.rendered_image.take() {
-            self.stale_images.push(old);
-        }
-        self.rendered_image = doc.as_ref().and_then(|d| match &d.body {
-            PreviewBody::Image { image, .. } => decoded_to_render_image(image),
-            PreviewBody::Pdf { rendered: Some(img), .. } => decoded_to_render_image(img),
-            _ => None,
+        self.rendered_image = doc.as_ref().and_then(|d| {
+            let (decoded, cache_page): (&DecodedImage, usize) = match &d.body {
+                PreviewBody::Image { image, .. } => (image.as_ref(), 0),
+                PreviewBody::Pdf {
+                    page: clamped_page,
+                    rendered: Some(img),
+                    ..
+                } => (img.as_ref(), *clamped_page),
+                _ => return None,
+            };
+            let key = RenderImageCacheKey::from_path(&d.path, d.size_bytes, cache_page);
+            if let Some(cached) = self.image_cache.get(&key) {
+                return Some(cached);
+            }
+            let handle = decoded_to_render_image(decoded)?;
+            if let Some(evicted) = self.image_cache.insert(key, Arc::clone(&handle)) {
+                self.stale_images.push(evicted);
+            }
+            Some(handle)
         });
 
         // Open native Haiku Media Kit session for Audio/Video previews (auto-playing live).
@@ -225,7 +356,7 @@ impl QuickLookView {
             }
             self.media_controls = controls;
         }
-        self.document = doc;
+        self.document = doc.map(Arc::new);
     }
 
     fn poll_media_playback(&mut self) {
@@ -301,7 +432,7 @@ impl QuickLookView {
     }
 
     fn is_media_document(&self) -> bool {
-        self.document.as_ref().is_some_and(PreviewDocument::is_media)
+        self.document.as_deref().is_some_and(PreviewDocument::is_media)
     }
 
     fn current_window_title(&self) -> String {
@@ -332,11 +463,10 @@ impl QuickLookView {
     }
 
     fn step_pdf_page(&mut self, delta: isize) {
-        let Some(PreviewDocument {
-            body: PreviewBody::Pdf { page, total_pages, .. },
-            ..
-        }) = &self.document
-        else {
+        let Some(doc) = self.document.as_deref() else {
+            return;
+        };
+        let PreviewBody::Pdf { page, total_pages, .. } = &doc.body else {
             return;
         };
         if *total_pages <= 1 {
@@ -350,11 +480,10 @@ impl QuickLookView {
     }
 
     fn jump_pdf_page(&mut self, target_page: usize) {
-        let Some(PreviewDocument {
-            body: PreviewBody::Pdf { page, total_pages, .. },
-            ..
-        }) = &self.document
-        else {
+        let Some(doc) = self.document.as_deref() else {
+            return;
+        };
+        let PreviewBody::Pdf { page, total_pages, .. } = &doc.body else {
             return;
         };
         if *total_pages <= 1 {
@@ -1532,6 +1661,12 @@ fn metadata_row(theme: &HaikuTheme, key: &str, value: &str) -> gpui::Div {
         )
 }
 
+impl Drop for QuickLookView {
+    fn drop(&mut self) {
+        self.ipc_stop.store(true, Ordering::Release);
+    }
+}
+
 impl Focusable for QuickLookView {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
@@ -1549,7 +1684,9 @@ impl Render for QuickLookView {
             let _ = window.drop_image(old);
         }
         self.sync_window_title(window);
-        window.request_animation_frame();
+        if should_request_animation_frame(self.is_media_document(), self.media_controls.playing) {
+            window.request_animation_frame();
+        }
 
         let m = self.theme.metrics();
         let vp_size = window.viewport_size();
@@ -1572,7 +1709,7 @@ impl Render for QuickLookView {
             .unwrap_or_else(|| self.catalog.tr("No file selected").to_string());
         let is_zoomable = self
             .document
-            .as_ref()
+            .as_deref()
             .is_some_and(PreviewDocument::is_image_or_pdf);
         let is_markdown = matches!(
             self.document.as_ref().map(|d| &d.body),
@@ -1852,4 +1989,54 @@ fn style_inline_word(
         el = el.line_through();
     }
     el.child(word)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn make_key(name: &str, size: u64, page: usize) -> RenderImageCacheKey {
+        RenderImageCacheKey {
+            path: PathBuf::from(name),
+            size_bytes: size,
+            modified: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            page,
+        }
+    }
+
+    #[test]
+    fn render_image_cache_reuses_handles_and_returns_lru_evictions_for_atlas_drop() {
+        let mut cache: BoundedImageCache<u32> = BoundedImageCache::new(3);
+        let k1 = make_key("/a.pdf", 100, 0);
+        let k2 = make_key("/a.pdf", 100, 1);
+        let k3 = make_key("/a.pdf", 100, 2);
+        let k4 = make_key("/b.pdf", 200, 0);
+
+        assert_eq!(cache.insert(k1.clone(), 10), None);
+        assert_eq!(cache.insert(k2.clone(), 20), None);
+        assert_eq!(cache.insert(k3.clone(), 30), None);
+        assert_eq!(cache.len(), 3);
+
+        // Accessing k1 promotes it to MRU so k2 becomes the LRU victim.
+        assert_eq!(cache.get(&k1), Some(10));
+        assert_eq!(cache.insert(k4.clone(), 40), Some(20));
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(&k2), None);
+        assert_eq!(cache.get(&k1), Some(10));
+        assert_eq!(cache.get(&k3), Some(30));
+        assert_eq!(cache.get(&k4), Some(40));
+
+        // File size change produces a distinct cache key (no stale image reuse).
+        let k1_modified = make_key("/a.pdf", 101, 0);
+        assert_eq!(cache.get(&k1_modified), None);
+    }
+
+    #[test]
+    fn animation_frame_policy_only_ticks_during_active_media_playback() {
+        assert!(!should_request_animation_frame(false, false));
+        assert!(!should_request_animation_frame(false, true));
+        assert!(!should_request_animation_frame(true, false));
+        assert!(should_request_animation_frame(true, true));
+    }
 }

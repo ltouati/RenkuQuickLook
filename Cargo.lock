@@ -1191,7 +1191,7 @@ dependencies = [
 [[package]]
 name = "gpui-renku"
 version = "0.1.0"
-source = "git+https://github.com/ltouati/renku-gpui?branch=main#4cca49b5ededbf99968e6ea497d3719d63bb954d"
+source = "git+https://github.com/ltouati/renku-gpui?branch=main#f334f98ea177ced5831cef49dff5f83037e7c3a0"
 dependencies = [
  "anyhow",
  "blade-graphics",
@@ -2802,7 +2802,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "renku-kit"
 version = "0.1.0"
-source = "git+https://github.com/ltouati/renku-gpui?branch=main#4cca49b5ededbf99968e6ea497d3719d63bb954d"
+source = "git+https://github.com/ltouati/renku-gpui?branch=main#f334f98ea177ced5831cef49dff5f83037e7c3a0"
 dependencies = [
  "gpui",
  "image",
@@ -2814,6 +2814,7 @@ dependencies = [
 name = "renku-quicklook"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "cc",
  "gpui",
  "gpui-renku",
@@ -2831,7 +2832,7 @@ dependencies = [
 [[package]]
 name = "renku-window"
 version = "0.1.0"
-source = "git+https://github.com/ltouati/renku-gpui?branch=main#4cca49b5ededbf99968e6ea497d3719d63bb954d"
+source = "git+https://github.com/ltouati/renku-gpui?branch=main#f334f98ea177ced5831cef49dff5f83037e7c3a0"
 dependencies = [
  "cc",
 ]

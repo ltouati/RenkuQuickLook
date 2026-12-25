@@ -23,12 +23,14 @@
 #include <Messenger.h>
 #include <Node.h>
 #include <NodeInfo.h>
+#include <OS.h>
 #include <Path.h>
 #include <TranslatorRoster.h>
 #include <TypeConstants.h>
 #include <fs_attr.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -55,6 +57,7 @@ struct IpcEvent {
 static BLocker sIpcLock("renku_ql_ipc");
 static std::deque<IpcEvent> sIpcQueue;
 static BMessageFilter* sIpcFilter = nullptr;
+static std::atomic<sem_id> sIpcSem{-1};
 
 static const uint32 kMsgQuickLookToggle = 'qltg';
 static const uint32 kMsgQuickLookUpdate = 'qlup';
@@ -143,10 +146,18 @@ public:
 
 		std::string path;
 		extract_first_path(message, path);
+		bool pushed = false;
 		if (sIpcLock.Lock()) {
-			if (sIpcQueue.size() < kMaxIpcEvents)
+			if (sIpcQueue.size() < kMaxIpcEvents) {
 				sIpcQueue.push_back(IpcEvent{kind, std::move(path)});
+				pushed = true;
+			}
 			sIpcLock.Unlock();
+		}
+		if (pushed) {
+			sem_id sem = sIpcSem.load(std::memory_order_acquire);
+			if (sem >= 0)
+				release_sem_etc(sem, 1, B_DO_NOT_RESCHEDULE);
 		}
 		return B_SKIP_MESSAGE;
 	}
@@ -315,6 +326,11 @@ renku_ql_ipc_install(void)
 		return -1;
 	if (!be_app->Lock())
 		return -2;
+	if (sIpcSem.load(std::memory_order_acquire) < 0) {
+		sem_id sem = create_sem(0, "renku_ql_ipc_sem");
+		if (sem >= 0)
+			sIpcSem.store(sem, std::memory_order_release);
+	}
 	if (sIpcFilter == nullptr) {
 		sIpcFilter = new (std::nothrow) QuickLookIpcFilter();
 		if (sIpcFilter != nullptr)
@@ -322,6 +338,33 @@ renku_ql_ipc_install(void)
 	}
 	be_app->Unlock();
 	return sIpcFilter != nullptr ? 0 : -3;
+}
+
+int32_t
+renku_ql_ipc_wait(uint32_t timeout_ms)
+{
+	if (sIpcLock.Lock()) {
+		bool hasPending = !sIpcQueue.empty();
+		sIpcLock.Unlock();
+		if (hasPending)
+			return 1;
+	}
+	sem_id sem = sIpcSem.load(std::memory_order_acquire);
+	if (sem < 0)
+		return -1;
+	bigtime_t timeoutUs = static_cast<bigtime_t>(timeout_ms) * 1000LL;
+	status_t st = acquire_sem_etc(sem, 1, B_RELATIVE_TIMEOUT, timeoutUs);
+	if (st == B_OK) {
+		if (sIpcLock.Lock()) {
+			bool hasPending = !sIpcQueue.empty();
+			sIpcLock.Unlock();
+			return hasPending ? 1 : 0;
+		}
+		return 1;
+	}
+	if (st == B_TIMED_OUT || st == B_INTERRUPTED)
+		return 0;
+	return -1;
 }
 
 int32_t
@@ -349,6 +392,9 @@ renku_ql_ipc_poll(int32_t* out_kind, char* out_path, uint32_t path_cap)
 void
 renku_ql_ipc_remove(void)
 {
+	sem_id oldSem = sIpcSem.exchange(-1, std::memory_order_acq_rel);
+	if (oldSem >= 0)
+		delete_sem(oldSem);
 	if (be_app != nullptr && sIpcFilter != nullptr && be_app->Lock()) {
 		be_app->RemoveCommonFilter(sIpcFilter);
 		delete sIpcFilter;

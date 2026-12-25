@@ -53,6 +53,7 @@ mod sys {
             attrs_cap: u32,
         ) -> i32;
         pub fn renku_ql_ipc_install() -> i32;
+        pub fn renku_ql_ipc_wait(timeout_ms: u32) -> i32;
         pub fn renku_ql_ipc_poll(
             out_kind: *mut i32,
             out_path: *mut c_char,
@@ -224,6 +225,21 @@ impl Drop for TrackerIpcGuard {
         unsafe {
             sys::renku_ql_ipc_remove();
         }
+    }
+}
+
+/// Sleeps on the native Tracker IPC semaphore up to `timeout_ms` at 0% CPU.
+/// Returns `1` when at least one IPC event is queued, `0` on timeout, or `-1`
+/// once the IPC filter has been removed during shutdown.
+pub fn wait_for_tracker_ipc(timeout_ms: u32) -> i32 {
+    #[cfg(target_os = "haiku")]
+    {
+        unsafe { sys::renku_ql_ipc_wait(timeout_ms) }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = timeout_ms;
+        -1
     }
 }
 

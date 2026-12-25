@@ -18,6 +18,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Hard cap on bytes read into memory for text/source/Markdown previews (64 KiB).
@@ -34,13 +35,13 @@ pub const MAX_IMAGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub enum PreviewBody {
     Image {
-        image: DecodedImage,
+        image: Arc<DecodedImage>,
         original_dims: Option<(u32, u32)>,
     },
     Pdf {
         page: usize,
         total_pages: usize,
-        rendered: Option<DecodedImage>,
+        rendered: Option<Arc<DecodedImage>>,
         summary_lines: Vec<String>,
     },
     Text {
@@ -364,7 +365,7 @@ impl QuickLookProvider for ImageProvider {
             modified_label: meta.modified_label.clone(),
             mime_type: meta.mime_type.clone(),
             body: PreviewBody::Image {
-                image: decoded,
+                image: Arc::new(decoded),
                 original_dims: orig_dims,
             },
         })
@@ -547,6 +548,7 @@ impl QuickLookProvider for PdfProvider {
                         None
                     } else {
                         bridge::decode_via_translation_roster(path, MAX_PREVIEW_IMAGE_DIM)
+                            .map(Arc::new)
                     };
                     let fmt = native
                         .as_ref()

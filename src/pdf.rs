@@ -5,8 +5,9 @@
 //!
 //! Features:
 //! - Bounded file reads (`MAX_PDF_FILE_BYTES`) and bounded render dimensions (`MAX_PDF_RENDER_DIM`).
-//! - Single-document + bounded 4-page LRU cache so stepping pages in multi-page PDFs
-//!   avoids re-reading the file or re-parsing the xref table.
+//! - Multi-document + byte-bounded multi-page LRU cache (`Arc<DecodedImage>`) keyed by
+//!   `(path, size, mtime, page_idx, max_dim)` so stepping pages or switching away and back
+//!   never re-parses the PDF or re-rasterizes cached pages.
 //! - Panic-isolated rasterization against malformed untrusted PDFs.
 //! - Embedded standard-14 fonts and CJK CMaps (zero external C/C++ or system-library dependencies).
 
@@ -21,15 +22,19 @@ use std::fs::File;
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 /// Hard cap on PDF file bytes loaded into memory (64 MiB).
 pub const MAX_PDF_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum rendered PDF page edge length in pixels (fits comfortably inside `2048×2048` atlas).
 pub const MAX_PDF_RENDER_DIM: u32 = 1400;
-/// Maximum number of rasterized pages retained in memory for the active PDF document.
-const MAX_CACHED_PAGES: usize = 4;
+/// Maximum parsed PDF documents retained in memory simultaneously.
+const MAX_CACHED_DOCS: usize = 4;
+/// Maximum rasterized PDF pages retained across cached documents.
+const MAX_CACHED_PAGES: usize = 16;
+/// Maximum total rasterized BGRA bytes retained across all cached PDF pages (64 MiB).
+const MAX_PDF_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PdfCacheKey {
@@ -38,10 +43,148 @@ struct PdfCacheKey {
     modified: Option<SystemTime>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PdfPageKey {
+    doc: PdfCacheKey,
+    page_idx: usize,
+    max_dim: u32,
+}
+
 struct CachedPdfDoc {
     key: PdfCacheKey,
     pdf: Pdf,
-    page_cache: VecDeque<(usize, DecodedImage)>,
+    total_pages: usize,
+    version_label: String,
+    title: Option<String>,
+    author: Option<String>,
+}
+
+struct CachedPdfPage {
+    key: PdfPageKey,
+    image: Arc<DecodedImage>,
+    bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PdfCacheStats {
+    pub doc_loads: u64,
+    pub page_renders: u64,
+    pub page_hits: u64,
+    pub cached_bytes: usize,
+}
+
+struct PdfCacheState {
+    max_docs: usize,
+    max_pages: usize,
+    max_bytes: usize,
+    docs: VecDeque<CachedPdfDoc>,
+    pages: VecDeque<CachedPdfPage>,
+    stats: PdfCacheStats,
+}
+
+impl PdfCacheState {
+    fn new(max_docs: usize, max_pages: usize, max_bytes: usize) -> Self {
+        Self {
+            max_docs: max_docs.max(1),
+            max_pages: max_pages.max(1),
+            max_bytes,
+            docs: VecDeque::with_capacity(max_docs.max(1)),
+            pages: VecDeque::with_capacity(max_pages.max(1)),
+            stats: PdfCacheStats::default(),
+        }
+    }
+
+    fn get_or_load_doc(
+        &mut self,
+        path: &Path,
+        size_bytes: u64,
+        key: &PdfCacheKey,
+    ) -> Result<&CachedPdfDoc, PdfRenderOutcome> {
+        if let Some(pos) = self.docs.iter().position(|c| &c.key == key) {
+            if pos > 0
+                && let Some(doc) = self.docs.remove(pos)
+            {
+                self.docs.push_front(doc);
+            }
+            return Ok(self.docs.front().unwrap());
+        }
+
+        let Some(bytes) = read_bounded_pdf(path, size_bytes) else {
+            return Err(PdfRenderOutcome::InvalidOrUnsupported);
+        };
+        let pdf = match Pdf::new(bytes) {
+            Ok(pdf) => pdf,
+            Err(LoadPdfError::Decryption(_)) => return Err(PdfRenderOutcome::Encrypted),
+            Err(LoadPdfError::Invalid) => return Err(PdfRenderOutcome::InvalidOrUnsupported),
+        };
+        let total_pages = pdf.pages().len();
+        let version_label = format_pdf_version(pdf.version());
+        let md = pdf.metadata();
+        let title = md.title.as_deref().and_then(decode_pdf_text_string);
+        let author = md.author.as_deref().and_then(decode_pdf_text_string);
+
+        // Invalidate any stale cached pages from an older version of the same path.
+        self.invalidate_stale_path(&key.path, key);
+
+        if self.docs.len() >= self.max_docs {
+            self.docs.pop_back();
+        }
+        self.docs.push_front(CachedPdfDoc {
+            key: key.clone(),
+            pdf,
+            total_pages,
+            version_label,
+            title,
+            author,
+        });
+        self.stats.doc_loads += 1;
+        Ok(self.docs.front().unwrap())
+    }
+
+    fn invalidate_stale_path(&mut self, path: &Path, current_key: &PdfCacheKey) {
+        self.docs
+            .retain(|d| d.key.path != path || &d.key == current_key);
+        let mut removed_bytes = 0usize;
+        self.pages.retain(|p| {
+            let keep = p.key.doc.path != path || &p.key.doc == current_key;
+            if !keep {
+                removed_bytes = removed_bytes.saturating_add(p.bytes);
+            }
+            keep
+        });
+        self.stats.cached_bytes = self.stats.cached_bytes.saturating_sub(removed_bytes);
+    }
+
+    fn lookup_page(&mut self, key: &PdfPageKey) -> Option<Arc<DecodedImage>> {
+        let pos = self.pages.iter().position(|p| &p.key == key)?;
+        let entry = self.pages.remove(pos)?;
+        let image = Arc::clone(&entry.image);
+        self.pages.push_front(entry);
+        self.stats.page_hits += 1;
+        Some(image)
+    }
+
+    fn insert_page(&mut self, key: PdfPageKey, image: Arc<DecodedImage>) {
+        let bytes = image.bgra.len();
+        if let Some(pos) = self.pages.iter().position(|p| p.key == key)
+            && let Some(old) = self.pages.remove(pos)
+        {
+            self.stats.cached_bytes = self.stats.cached_bytes.saturating_sub(old.bytes);
+        }
+        if bytes > self.max_bytes {
+            return;
+        }
+        while !self.pages.is_empty()
+            && (self.pages.len() >= self.max_pages
+                || self.stats.cached_bytes.saturating_add(bytes) > self.max_bytes)
+        {
+            if let Some(evicted) = self.pages.pop_back() {
+                self.stats.cached_bytes = self.stats.cached_bytes.saturating_sub(evicted.bytes);
+            }
+        }
+        self.stats.cached_bytes = self.stats.cached_bytes.saturating_add(bytes);
+        self.pages.push_front(CachedPdfPage { key, image, bytes });
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -49,7 +192,7 @@ pub enum PdfRenderOutcome {
     Rendered {
         page: usize,
         total_pages: usize,
-        image: DecodedImage,
+        image: Arc<DecodedImage>,
         version_label: String,
         title: Option<String>,
         author: Option<String>,
@@ -58,15 +201,33 @@ pub enum PdfRenderOutcome {
     InvalidOrUnsupported,
 }
 
-/// Thread-safe, bounded PDF renderer with active-document + recent-page caching.
-#[derive(Default)]
+/// Thread-safe, bounded PDF renderer with multi-document + multi-page LRU caching.
 pub struct PdfRenderer {
-    active: Mutex<Option<CachedPdfDoc>>,
+    cache: Mutex<PdfCacheState>,
+}
+
+impl Default for PdfRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl PdfRenderer {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_limits(MAX_CACHED_DOCS, MAX_CACHED_PAGES, MAX_PDF_CACHE_BYTES)
+    }
+
+    pub fn with_limits(max_docs: usize, max_pages: usize, max_bytes: usize) -> Self {
+        Self {
+            cache: Mutex::new(PdfCacheState::new(max_docs, max_pages, max_bytes)),
+        }
+    }
+
+    pub fn stats(&self) -> PdfCacheStats {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats
     }
 
     /// Loads (or reuses cached) `path` and renders `requested_page` (0-indexed, clamped).
@@ -81,65 +242,50 @@ impl PdfRenderer {
             return PdfRenderOutcome::InvalidOrUnsupported;
         }
         let modified = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
-        let key = PdfCacheKey {
+        let doc_key = PdfCacheKey {
             path: path.to_path_buf(),
             size_bytes,
             modified,
         };
 
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let needs_load = guard.as_ref().is_none_or(|c| c.key != key);
-        if needs_load {
-            *guard = None;
-            let bytes = match read_bounded_pdf(path, size_bytes) {
-                Some(b) => b,
-                None => return PdfRenderOutcome::InvalidOrUnsupported,
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (total_pages, version_label, title, author) =
+            match guard.get_or_load_doc(path, size_bytes, &doc_key) {
+                Ok(doc) => (
+                    doc.total_pages,
+                    doc.version_label.clone(),
+                    doc.title.clone(),
+                    doc.author.clone(),
+                ),
+                Err(outcome) => return outcome,
             };
-            match Pdf::new(bytes) {
-                Ok(pdf) => {
-                    *guard = Some(CachedPdfDoc {
-                        key,
-                        pdf,
-                        page_cache: VecDeque::with_capacity(MAX_CACHED_PAGES),
-                    });
-                }
-                Err(LoadPdfError::Decryption(_)) => return PdfRenderOutcome::Encrypted,
-                Err(LoadPdfError::Invalid) => return PdfRenderOutcome::InvalidOrUnsupported,
-            }
-        }
 
-        let Some(cached) = guard.as_mut() else {
-            return PdfRenderOutcome::InvalidOrUnsupported;
-        };
-
-        let pages = cached.pdf.pages();
-        let total_pages = pages.len();
         if total_pages == 0 {
             return PdfRenderOutcome::InvalidOrUnsupported;
         }
         let page_idx = requested_page.min(total_pages - 1);
-        let version_label = format_pdf_version(cached.pdf.version());
-        let md = cached.pdf.metadata();
-        let title = md.title.as_deref().and_then(decode_pdf_text_string);
-        let author = md.author.as_deref().and_then(decode_pdf_text_string);
+        let page_key = PdfPageKey {
+            doc: doc_key,
+            page_idx,
+            max_dim,
+        };
 
-        // Fast path: return cached rasterized page (MRU promotion).
-        if let Some(pos) = cached.page_cache.iter().position(|(idx, _)| *idx == page_idx)
-            && let Some((idx, img)) = cached.page_cache.remove(pos)
-        {
-            let cloned = img.clone();
-            cached.page_cache.push_front((idx, img));
+        // Fast path: zero-copy Arc hit from multi-document page LRU cache.
+        if let Some(image) = guard.lookup_page(&page_key) {
             return PdfRenderOutcome::Rendered {
                 page: page_idx,
                 total_pages,
-                image: cloned,
+                image,
                 version_label,
                 title,
                 author,
             };
         }
 
-        let page = &pages[page_idx];
+        let Some(doc) = guard.docs.front() else {
+            return PdfRenderOutcome::InvalidOrUnsupported;
+        };
+        let page = &doc.pdf.pages()[page_idx];
         let (pw, ph) = page.render_dimensions();
         let Some(scale) = compute_pdf_scale(pw, ph, max_dim) else {
             return PdfRenderOutcome::InvalidOrUnsupported;
@@ -166,14 +312,12 @@ impl PdfRenderer {
         .ok()
         .flatten();
 
-        let Some(image) = rendered else {
+        let Some(image) = rendered.map(Arc::new) else {
             return PdfRenderOutcome::InvalidOrUnsupported;
         };
 
-        if cached.page_cache.len() >= MAX_CACHED_PAGES {
-            cached.page_cache.pop_back();
-        }
-        cached.page_cache.push_front((page_idx, image.clone()));
+        guard.stats.page_renders += 1;
+        guard.insert_page(page_key, Arc::clone(&image));
 
         PdfRenderOutcome::Rendered {
             page: page_idx,
@@ -363,7 +507,7 @@ mod tests {
             other => panic!("expected rendered outcomes, got {other:?}"),
         }
 
-        // Switching to p2 replaces cache and renders yellow (R>220, G>220, B<20 in BGRA)
+        // Switching to p2 renders yellow (R>220, G>220, B<20 in BGRA)
         match renderer.render_page(&p2, b2.len() as u64, 0, 200) {
             PdfRenderOutcome::Rendered { image, .. } => {
                 let mid = ((image.height / 2) * image.width + (image.width / 2)) as usize * 4;
@@ -371,6 +515,100 @@ mod tests {
             }
             other => panic!("expected rendered p2, got {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_renderer_caches_across_documents_dimensions_and_enforces_byte_budget() {
+        let dir = std::env::temp_dir().join("renku_ql_pdf_multidoc_cache_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_pdf = |r: f32, g: f32, b: f32| -> Vec<u8> {
+            let stream = format!("{r} {g} {b} rg 0 0 100 100 re f\n");
+            let objs = [
+                "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>".to_string(),
+                format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+            ];
+            let mut out = b"%PDF-1.4\n".to_vec();
+            let mut offs = Vec::new();
+            for (i, o) in objs.iter().enumerate() {
+                offs.push(out.len());
+                out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+            }
+            let xref = out.len();
+            out.extend_from_slice(
+                format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+            );
+            for off in offs {
+                out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            }
+            out.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                    objs.len() + 1
+                )
+                .as_bytes(),
+            );
+            out
+        };
+
+        let p1 = dir.join("doc1.pdf");
+        let p2 = dir.join("doc2.pdf");
+        let b1 = make_pdf(0.0, 1.0, 0.0);
+        let b2 = make_pdf(0.0, 0.0, 1.0);
+        std::fs::write(&p1, &b1).unwrap();
+        std::fs::write(&p2, &b2).unwrap();
+
+        let renderer = PdfRenderer::new();
+        let img1 = match renderer.render_page(&p1, b1.len() as u64, 0, 200) {
+            PdfRenderOutcome::Rendered { image, .. } => image,
+            other => panic!("expected rendered p1, got {other:?}"),
+        };
+        assert_eq!(renderer.stats().doc_loads, 1);
+        assert_eq!(renderer.stats().page_renders, 1);
+        assert_eq!(renderer.stats().page_hits, 0);
+
+        // Switch to p2, then return to p1 -> zero re-parse, zero re-rasterize, zero pixel copy!
+        let _ = renderer.render_page(&p2, b2.len() as u64, 0, 200);
+        assert_eq!(renderer.stats().doc_loads, 2);
+        assert_eq!(renderer.stats().page_renders, 2);
+
+        let img1_again = match renderer.render_page(&p1, b1.len() as u64, 0, 200) {
+            PdfRenderOutcome::Rendered { image, .. } => image,
+            other => panic!("expected cached p1, got {other:?}"),
+        };
+        assert_eq!(renderer.stats().doc_loads, 2);
+        assert_eq!(renderer.stats().page_renders, 2);
+        assert_eq!(renderer.stats().page_hits, 1);
+        assert!(
+            std::sync::Arc::ptr_eq(&img1, &img1_again),
+            "cache hit must return shared Arc<DecodedImage> without cloning pixels"
+        );
+
+        // Distinct max_dim must not return the stale 200px image
+        let img1_hi = match renderer.render_page(&p1, b1.len() as u64, 0, 300) {
+            PdfRenderOutcome::Rendered { image, .. } => image,
+            other => panic!("expected 300px p1, got {other:?}"),
+        };
+        assert_eq!(img1_hi.width, 300);
+        assert_eq!(renderer.stats().page_renders, 3);
+        assert_eq!(renderer.stats().doc_loads, 2);
+
+        // Bounded byte budget evicts oldest rasterized page cleanly
+        let tiny_budget = 200 * 200 * 4 + 1024; // fits 1 page of 200x200 BGRA, not 2
+        let bounded = PdfRenderer::with_limits(2, 16, tiny_budget);
+        let _ = bounded.render_page(&p1, b1.len() as u64, 0, 200);
+        let _ = bounded.render_page(&p2, b2.len() as u64, 0, 200);
+        assert!(
+            bounded.stats().cached_bytes <= tiny_budget,
+            "cache must respect configured byte budget: {} > {}",
+            bounded.stats().cached_bytes,
+            tiny_budget
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
