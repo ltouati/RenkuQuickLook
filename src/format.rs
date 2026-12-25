@@ -20,6 +20,133 @@ pub fn step_zoom(current: u32, delta_steps: i32) -> u32 {
     clamp_zoom(next.clamp(0, i64::from(u32::MAX)) as u32)
 }
 
+/// Selects a crisp PDF rasterization edge cap based on the active zoom level,
+/// staying strictly below `RenkuAtlas`'s 2048 px single-page limit so zoomed
+/// PDF text stays sharp without overflowing the GPU atlas.
+pub fn pdf_target_render_dim(zoom_percent: u32) -> u32 {
+    match clamp_zoom(zoom_percent) {
+        0..=100 => 1400,
+        101..=150 => 1700,
+        _ => 1950,
+    }
+}
+
+/// Tracks zoom percentage and X/Y pan offsets (with clamped drag bounds) for
+/// zoomable image, SVG, font specimen, and PDF sheets.
+#[derive(Debug, Clone)]
+pub struct PanZoomState {
+    pub zoom_percent: u32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    dragging: bool,
+    drag_last: (f32, f32),
+    max_pan: (f32, f32),
+}
+
+impl Default for PanZoomState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PanZoomState {
+    pub fn new() -> Self {
+        Self {
+            zoom_percent: 100,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            dragging: false,
+            drag_last: (0.0, 0.0),
+            max_pan: (0.0, 0.0),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.zoom_percent = 100;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.dragging = false;
+        self.max_pan = (0.0, 0.0);
+    }
+
+    pub fn reset_pan(&mut self) {
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.dragging = false;
+    }
+
+    pub fn step_zoom(&mut self, delta_steps: i32) -> u32 {
+        self.zoom_percent = step_zoom(self.zoom_percent, delta_steps);
+        if self.zoom_percent <= 100 {
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+        }
+        self.zoom_percent
+    }
+
+    pub fn update_bounds(&mut self, content_w: f32, content_h: f32, vp_w: f32, vp_h: f32) {
+        let max_x = ((content_w - vp_w) * 0.5).max(0.0);
+        let max_y = ((content_h - vp_h) * 0.5).max(0.0);
+        self.max_pan = (max_x, max_y);
+        self.clamp_pan();
+    }
+
+    pub fn can_pan(&self) -> bool {
+        self.max_pan.0 > 0.5 || self.max_pan.1 > 0.5
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    pub fn begin_drag(&mut self, x: f32, y: f32) -> bool {
+        if !self.can_pan() {
+            return false;
+        }
+        self.dragging = true;
+        self.drag_last = (x, y);
+        true
+    }
+
+    pub fn drag_to(&mut self, x: f32, y: f32) -> bool {
+        if !self.dragging {
+            return false;
+        }
+        let dx = x - self.drag_last.0;
+        let dy = y - self.drag_last.1;
+        self.drag_last = (x, y);
+        if !dx.is_finite() || !dy.is_finite() {
+            return false;
+        }
+        let prev = (self.pan_x, self.pan_y);
+        self.pan_x += dx;
+        self.pan_y += dy;
+        self.clamp_pan();
+        (self.pan_x - prev.0).abs() > 0.01 || (self.pan_y - prev.1).abs() > 0.01
+    }
+
+    pub fn scroll_pan(&mut self, dx: f32, dy: f32) -> bool {
+        if !self.can_pan() {
+            return false;
+        }
+        let prev = (self.pan_x, self.pan_y);
+        self.pan_x += dx;
+        self.pan_y += dy;
+        self.clamp_pan();
+        (self.pan_x - prev.0).abs() > 0.01 || (self.pan_y - prev.1).abs() > 0.01
+    }
+
+    pub fn end_drag(&mut self) {
+        self.dragging = false;
+    }
+
+    fn clamp_pan(&mut self) {
+        let (mx, my) = self.max_pan;
+        self.pan_x = if mx > 0.0 { self.pan_x.clamp(-mx, mx) } else { 0.0 };
+        self.pan_y = if my > 0.0 { self.pan_y.clamp(-my, my) } else { 0.0 };
+    }
+}
+
 /// Formats byte counts in IEC binary units (`B`, `KiB`, `MiB`, `GiB`).
 pub fn format_iec_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -126,6 +253,15 @@ impl SiblingList {
         }
         self.current_path()
     }
+
+    pub fn peek_offset(&self, delta: isize) -> Option<&Path> {
+        if self.entries.len() <= 1 {
+            return None;
+        }
+        let len = self.entries.len() as isize;
+        let idx = (self.current as isize + delta).rem_euclid(len) as usize;
+        (idx != self.current).then(|| self.entries[idx].as_path())
+    }
 }
 
 #[cfg(test)]
@@ -148,6 +284,36 @@ mod tests {
         assert_eq!(step_zoom(100, -1), 75);
         assert_eq!(step_zoom(50, -5), MIN_ZOOM_PERCENT);
         assert_eq!(step_zoom(400, 5), MAX_ZOOM_PERCENT);
+
+        assert_eq!(pdf_target_render_dim(100), 1400);
+        assert_eq!(pdf_target_render_dim(125), 1700);
+        assert_eq!(pdf_target_render_dim(150), 1700);
+        assert_eq!(pdf_target_render_dim(200), 1950);
+        assert!(pdf_target_render_dim(400) < 2048);
+    }
+
+    #[test]
+    fn pan_zoom_state_clamps_pan_and_resets_at_fit() {
+        let mut pz = PanZoomState::new();
+        pz.update_bounds(600.0, 400.0, 800.0, 500.0);
+        assert!(!pz.can_pan());
+        assert!(!pz.begin_drag(100.0, 100.0));
+
+        // Zoom in so content exceeds viewport by 400px W and 300px H (max pan 200, 150)
+        pz.step_zoom(4);
+        assert_eq!(pz.zoom_percent, 200);
+        pz.update_bounds(1200.0, 800.0, 800.0, 500.0);
+        assert!(pz.can_pan());
+        assert!(pz.begin_drag(100.0, 100.0));
+        assert!(pz.drag_to(500.0, -300.0));
+        assert!((pz.pan_x - 200.0).abs() < 1e-3);
+        assert!((pz.pan_y - (-150.0)).abs() < 1e-3);
+        pz.end_drag();
+
+        // Zooming back to 100% centers cleanly
+        pz.step_zoom(-4);
+        assert_eq!(pz.zoom_percent, 100);
+        assert_eq!((pz.pan_x, pz.pan_y), (0.0, 0.0));
     }
 
     #[test]
@@ -166,6 +332,9 @@ mod tests {
         let mut list = SiblingList::from_path(&b);
         assert_eq!(list.len(), 3);
         assert_eq!(list.index(), 1);
+        assert_eq!(list.peek_offset(1), Some(c.as_path()));
+        assert_eq!(list.peek_offset(-1), Some(a.as_path()));
+        assert_eq!(list.peek_offset(0), None);
         assert_eq!(list.step(1), c.as_path());
         assert_eq!(list.step(1), a.as_path());
         assert_eq!(list.step(-1), c.as_path());

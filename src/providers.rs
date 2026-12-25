@@ -212,12 +212,63 @@ impl PreviewDocument {
             _ => false,
         }
     }
+
+    /// Returns the primary decoded image suitable for clipboard image copy, if any.
+    pub fn copyable_image(&self, anim_frame_idx: usize) -> Option<&DecodedImage> {
+        match &self.body {
+            PreviewBody::Image { image, .. } => Some(image.as_ref()),
+            PreviewBody::AnimatedImage { frames, .. } => {
+                frames.get(anim_frame_idx).or_else(|| frames.first()).map(Arc::as_ref)
+            }
+            PreviewBody::Svg { image, .. } => Some(image.as_ref()),
+            PreviewBody::Font { specimen, .. } => Some(specimen.as_ref()),
+            PreviewBody::Pdf { rendered: Some(img), .. } => Some(img.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Returns plain UTF-8 text to copy to `be_clipboard` for textual previews,
+    /// falling back to the file path when no textual preview body exists.
+    pub fn copyable_text(&self, prefer_source: bool) -> String {
+        fn join_lines(lines: &[Vec<HighlightSpan>]) -> String {
+            lines
+                .iter()
+                .map(|row| row.iter().map(|s| s.text.as_str()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        match &self.body {
+            PreviewBody::Text { lines, .. } => join_lines(lines),
+            PreviewBody::Markdown { source_lines, .. } => join_lines(source_lines),
+            PreviewBody::Svg { source_lines, .. } if prefer_source && !source_lines.is_empty() => {
+                join_lines(source_lines)
+            }
+            PreviewBody::Table {
+                headers,
+                rows,
+                source_lines,
+                ..
+            } => {
+                if prefer_source {
+                    join_lines(source_lines)
+                } else {
+                    let mut out = vec![headers.join("\t")];
+                    for r in rows {
+                        out.push(r.join("\t"));
+                    }
+                    out.join("\n")
+                }
+            }
+            _ => self.path.display().to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PreviewOptions {
     pub page: usize,
     pub dark_mode: bool,
+    pub render_max_dim: Option<u32>,
 }
 
 pub trait QuickLookProvider: Send + Sync {
@@ -687,11 +738,12 @@ impl QuickLookProvider for PdfProvider {
             return None;
         }
 
+        let target_dim = opts.render_max_dim.unwrap_or(MAX_PDF_RENDER_DIM).clamp(512, 1950);
         let mut encrypted = false;
         let (clamped_page, total_pages, rendered, format_label, mut summary_lines) =
             match self
                 .renderer
-                .render_page(path, meta.size_bytes, opts.page, MAX_PDF_RENDER_DIM)
+                .render_page(path, meta.size_bytes, opts.page, target_dim)
             {
                 PdfRenderOutcome::Rendered {
                     page,
@@ -1240,6 +1292,7 @@ impl QuickLookEngine {
             PreviewOptions {
                 page,
                 dark_mode: false,
+                render_max_dim: None,
             },
             cancel,
         )
@@ -1671,6 +1724,15 @@ mod tests {
         std::fs::write(&gif_path, gbuf.into_inner()).unwrap();
         let gif_doc = engine.load_preview(&gif_path, 0, &cancel).expect("gif");
         assert!(gif_doc.is_animated());
+        assert!(gif_doc.copyable_image(0).is_some());
+        assert!(gif_doc.copyable_image(1).is_some());
+
+        // Copyable image & text contracts across visual vs tabular vs source modes.
+        assert!(svg_doc.copyable_image(0).is_some());
+        assert!(svg_doc.copyable_text(true).contains("<svg"));
+        assert!(csv_doc.copyable_image(0).is_none());
+        assert!(csv_doc.copyable_text(false).contains("Subsystem\tFPS\tCPU"));
+        assert!(csv_doc.copyable_text(true).contains("Subsystem,FPS,CPU"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

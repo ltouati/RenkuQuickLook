@@ -235,7 +235,7 @@ fn main() {
 
     let auto_play_media = headless_frames.is_none();
     Application::with_platform(platform).run(move |cx| {
-        let bounds = Bounds::centered(None, size(px(840.0), px(580.0)), cx);
+        let bounds = Bounds::centered(None, size(px(940.0), px(620.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

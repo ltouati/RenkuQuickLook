@@ -41,3 +41,9 @@ Spreadsheet	QuickLook	Preview kind label for CSV/TSV tabular files	Tabelle
 rows	QuickLook	Plural row count unit for tables	Zeilen
 frames	QuickLook	Plural frame count unit for animated images	Bilder
 glyphs	QuickLook	Plural glyph count unit for fonts	Glyphen
+Copy	QuickLook	Toolbar button to copy preview content to clipboard	Kopieren
+Copied	QuickLook	Brief confirmation shown after copying to clipboard	Kopiert
+Fullscreen	QuickLook	Toolbar button to enter fullscreen preview	Vollbild
+Exit Fullscreen	QuickLook	Toolbar button to leave fullscreen preview	Vollbild beenden
+Open With…	QuickLook	Popup menu header listing apps that support the file	Öffnen mit…
+No other apps available	QuickLook	Fallback row when no supporting apps are found	Keine weiteren Apps verfügbar

@@ -10,22 +10,25 @@ use crate::media_ui::{
     timeline_track_bounds, volume_track_bounds,
 };
 use gpui::{
-    Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, RenderImage, ScrollDelta,
-    ScrollEvent, Styled, Window, div, img, px, rgb, rgba,
+    ClipboardItem, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, RenderImage,
+    ScrollDelta, ScrollEvent, Styled, Window, div, img, px, rgb, rgba,
 };
 use image::{Frame, RgbaImage};
 use renku_kit::{
-    B_DARKEN_2_TINT, ButtonStyle, HaikuTheme, IconCache, ScrollBarState, recessed_outer_frame,
-    renku_badge, renku_button, renku_group_frame, renku_keycap, renku_separator,
-    renku_vertical_scrollbar, tint_color,
+    B_DARKEN_2_TINT, B_DARKEN_3_TINT, ButtonStyle, HaikuTheme, IconCache, ScrollBarState,
+    recessed_outer_frame, renku_badge, renku_button, renku_group_frame, renku_keycap,
+    renku_separator, renku_vertical_scrollbar, tint_color,
 };
 use renku_quicklook::animated::frame_index_for_elapsed;
 use renku_quicklook::bridge::{
-    DecodedImage, TrackerIpcEvent, TrackerIpcGuard, TrackerSelectionEchoFilter, select_in_tracker,
+    DecodedImage, SupportingApp, TrackerIpcEvent, TrackerIpcGuard, TrackerSelectionEchoFilter,
+    copy_image_to_clipboard, list_supporting_apps, open_with_app, select_in_tracker,
     wait_for_tracker_ipc,
 };
-use renku_quicklook::format::{SiblingList, format_iec_bytes, step_zoom};
+use renku_quicklook::format::{
+    PanZoomState, SiblingList, format_iec_bytes, pdf_target_render_dim,
+};
 use renku_quicklook::i18n::Catalog;
 use renku_quicklook::loader::{
     AsyncLoader, LOADING_REVEAL_DELAY, indeterminate_bar_offset, should_reveal_loading_indicator,
@@ -55,16 +58,18 @@ struct RenderImageCacheKey {
     size_bytes: u64,
     modified: Option<SystemTime>,
     page: usize,
+    render_dim: u32,
 }
 
 impl RenderImageCacheKey {
-    fn from_path(path: &Path, size_bytes: u64, page: usize) -> Self {
+    fn from_path(path: &Path, size_bytes: u64, page: usize, render_dim: u32) -> Self {
         let modified = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
         Self {
             path: path.to_path_buf(),
             size_bytes,
             modified,
             page,
+            render_dim,
         }
     }
 }
@@ -137,6 +142,7 @@ struct PreviewLoadRequest {
 struct PreviewLoadPayload {
     path: PathBuf,
     page: usize,
+    render_dim: u32,
     document: Option<PreviewDocument>,
     predecoded_image: Option<Arc<RenderImage>>,
     media_session: Option<MediaSession>,
@@ -176,11 +182,13 @@ fn execute_preview_load(
     req: PreviewLoadRequest,
     cancel: &AtomicBool,
 ) -> PreviewLoadPayload {
+    let render_dim = req.opts.render_max_dim.unwrap_or(0);
     let mut doc = engine.load_preview_with_options(&req.path, req.opts, cancel);
     if cancel.load(Ordering::Acquire) {
         return PreviewLoadPayload {
             path: req.path,
             page: req.opts.page,
+            render_dim,
             document: None,
             predecoded_image: None,
             media_session: None,
@@ -209,6 +217,7 @@ fn execute_preview_load(
         return PreviewLoadPayload {
             path: req.path,
             page: req.opts.page,
+            render_dim,
             document: None,
             predecoded_image: None,
             media_session: None,
@@ -250,6 +259,7 @@ fn execute_preview_load(
                 return PreviewLoadPayload {
                     path: req.path,
                     page: req.opts.page,
+                    render_dim,
                     document: None,
                     predecoded_image: None,
                     media_session: None,
@@ -302,6 +312,7 @@ fn execute_preview_load(
     PreviewLoadPayload {
         path: req.path,
         page: req.opts.page,
+        render_dim,
         document: doc,
         predecoded_image,
         media_session,
@@ -324,8 +335,12 @@ pub struct QuickLookView {
     rendered_image: Option<Arc<RenderImage>>,
     image_cache: BoundedImageCache<Arc<RenderImage>>,
     stale_images: Vec<Arc<RenderImage>>,
-    zoom_percent: u32,
+    pan_zoom: PanZoomState,
+    pdf_rendered_dim: u32,
     pdf_page: usize,
+    copied_until: Option<Instant>,
+    open_with_open: bool,
+    supporting_apps: Vec<SupportingApp>,
     scrollbar: ScrollBarState,
     last_track_travel: f32,
     focus_handle: FocusHandle,
@@ -453,8 +468,12 @@ impl QuickLookView {
             rendered_image: None,
             image_cache: BoundedImageCache::new(MAX_RESIDENT_GPU_IMAGES),
             stale_images: Vec::new(),
-            zoom_percent: 100,
+            pan_zoom: PanZoomState::new(),
+            pdf_rendered_dim: pdf_target_render_dim(100),
             pdf_page: initial_page,
+            copied_until: None,
+            open_with_open: false,
+            supporting_apps: Vec::new(),
             scrollbar: ScrollBarState::new(),
             last_track_travel: 240.0,
             focus_handle: cx.focus_handle(),
@@ -482,15 +501,18 @@ impl QuickLookView {
         // Stop any active audio/video session immediately so sound ceases before
         // the next file finishes decoding.
         self.media_session = None;
+        self.open_with_open = false;
         self.pdf_page = page;
         self.scrollbar.offset = 0;
         self.show_source = false;
 
+        let target_dim = pdf_target_render_dim(self.pan_zoom.zoom_percent);
         let req = PreviewLoadRequest {
             path: path.to_path_buf(),
             opts: PreviewOptions {
                 page,
                 dark_mode: self.theme.is_dark(),
+                render_max_dim: Some(target_dim),
             },
             prev_volume: self.media_controls.volume,
             prev_muted: self.media_controls.muted,
@@ -533,6 +555,121 @@ impl QuickLookView {
         .detach();
     }
 
+    /// Re-rasterizes the current PDF page at a sharper resolution tier after
+    /// zooming in/out, keeping the existing page visible with zero flicker.
+    fn reload_pdf_for_zoom(&mut self, target_dim: u32) {
+        if !self.is_pdf_document() || target_dim == self.pdf_rendered_dim {
+            return;
+        }
+        let path = self.siblings.current_path().to_path_buf();
+        let req = PreviewLoadRequest {
+            path,
+            opts: PreviewOptions {
+                page: self.pdf_page,
+                dark_mode: self.theme.is_dark(),
+                render_max_dim: Some(target_dim),
+            },
+            prev_volume: self.media_controls.volume,
+            prev_muted: self.media_controls.muted,
+        };
+        if !self.async_loading {
+            let cancel = AtomicBool::new(false);
+            let payload = execute_preview_load(&self.engine, req, &cancel);
+            self.apply_load_payload(payload);
+            return;
+        }
+        let _ = self.loader.submit(req);
+    }
+
+    fn apply_zoom_step(&mut self, delta_steps: i32) {
+        let next = self.pan_zoom.step_zoom(delta_steps);
+        if self.is_pdf_document() {
+            let target_dim = pdf_target_render_dim(next);
+            self.reload_pdf_for_zoom(target_dim);
+        }
+    }
+
+    fn reset_zoom(&mut self) {
+        self.pan_zoom.reset();
+        if self.is_pdf_document() {
+            let target_dim = pdf_target_render_dim(100);
+            self.reload_pdf_for_zoom(target_dim);
+        }
+    }
+
+    fn is_zoomable_active(&self) -> bool {
+        self.loading.is_none()
+            && !self.show_source
+            && self
+                .document
+                .as_deref()
+                .is_some_and(PreviewDocument::is_image_or_pdf)
+    }
+
+    fn is_copied_active(&self) -> bool {
+        self.copied_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    fn copy_current(&mut self, cx: &mut Context<Self>) {
+        self.open_with_open = false;
+        let mut copied = false;
+        if let Some(doc) = self.document.as_deref() {
+            if !self.show_source
+                && let Some(img) = doc.copyable_image(self.anim_frame_idx)
+            {
+                copied = copy_image_to_clipboard(img);
+            }
+            if !copied {
+                let text = doc.copyable_text(self.show_source);
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                copied = true;
+            }
+        } else {
+            let path_str = self.siblings.current_path().display().to_string();
+            cx.write_to_clipboard(ClipboardItem::new_string(path_str));
+            copied = true;
+        }
+        if copied {
+            let deadline = Instant::now() + std::time::Duration::from_millis(1600);
+            self.copied_until = Some(deadline);
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1650))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.copied_until == Some(deadline) {
+                        view.copied_until = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn toggle_open_with_menu(&mut self) {
+        if self.open_with_open {
+            self.open_with_open = false;
+        } else {
+            self.supporting_apps = list_supporting_apps(self.siblings.current_path());
+            self.open_with_open = true;
+        }
+    }
+
+    fn open_with_selected(&mut self, app_sig: &str, cx: &mut Context<Self>) {
+        self.open_with_open = false;
+        self.loader.cancel_current();
+        self.loading = None;
+        self.media_session = None;
+        renku_quicklook::media::shutdown_all_media();
+        let path = self.siblings.current_path();
+        if !open_with_app(app_sig, path) {
+            let _ = Command::new("/bin/open").arg(path).spawn();
+        }
+        cx.quit();
+    }
+
     fn apply_load_payload(&mut self, payload: PreviewLoadPayload) {
         self.loading = None;
         self.media_session = None;
@@ -561,18 +698,28 @@ impl QuickLookView {
                     .clone()
                     .or_else(|| frames.first().and_then(|f| decoded_to_render_image(f)));
             }
-            let (decoded, cache_page): (&DecodedImage, usize) = match &d.body {
-                PreviewBody::Image { image, .. } => (image.as_ref(), 0),
-                PreviewBody::Svg { image, .. } => (image.as_ref(), 0),
-                PreviewBody::Font { specimen, .. } => (specimen.as_ref(), usize::from(self.theme.is_dark())),
+            let (decoded, cache_page, cache_dim): (&DecodedImage, usize, u32) = match &d.body {
+                PreviewBody::Image { image, .. } => (image.as_ref(), 0, 0),
+                PreviewBody::Svg { image, .. } => (image.as_ref(), 0, 0),
+                PreviewBody::Font { specimen, .. } => {
+                    (specimen.as_ref(), usize::from(self.theme.is_dark()), 0)
+                }
                 PreviewBody::Pdf {
                     page: clamped_page,
                     rendered: Some(img),
                     ..
-                } => (img.as_ref(), *clamped_page),
+                } => (
+                    img.as_ref(),
+                    *clamped_page,
+                    if payload.render_dim > 0 {
+                        payload.render_dim
+                    } else {
+                        pdf_target_render_dim(100)
+                    },
+                ),
                 _ => return None,
             };
-            let key = RenderImageCacheKey::from_path(&d.path, d.size_bytes, cache_page);
+            let key = RenderImageCacheKey::from_path(&d.path, d.size_bytes, cache_page, cache_dim);
             if let Some(cached) = self.image_cache.get(&key) {
                 return Some(cached);
             }
@@ -590,8 +737,14 @@ impl QuickLookView {
             && let PreviewBody::Pdf { page, .. } = &d.body
         {
             self.pdf_page = *page;
+            self.pdf_rendered_dim = if payload.render_dim > 0 {
+                payload.render_dim
+            } else {
+                pdf_target_render_dim(100)
+            };
         } else {
             self.pdf_page = payload.page;
+            self.pdf_rendered_dim = pdf_target_render_dim(100);
         }
 
         if let Some(mut controls) = payload.media_controls {
@@ -732,7 +885,7 @@ impl QuickLookView {
 
     fn step_sibling(&mut self, delta: isize, cx: &mut Context<Self>) {
         let next = self.siblings.step(delta).to_path_buf();
-        self.zoom_percent = 100;
+        self.pan_zoom.reset();
         self.start_load(&next, 0, cx);
         self.echo_filter.record(&next);
         let _ = select_in_tracker(&next);
@@ -752,6 +905,7 @@ impl QuickLookView {
         // rapid Left/Right presses skip intermediate pages while decoding.
         let next = (self.pdf_page as isize + delta).clamp(0, (*total_pages - 1) as isize) as usize;
         if next != self.pdf_page {
+            self.pan_zoom.reset_pan();
             let cur = self.siblings.current_path().to_path_buf();
             self.start_load(&cur, next, cx);
         }
@@ -769,6 +923,7 @@ impl QuickLookView {
         }
         let next = target_page.min(total_pages - 1);
         if next != self.pdf_page {
+            self.pan_zoom.reset_pan();
             let cur = self.siblings.current_path().to_path_buf();
             self.start_load(&cur, next, cx);
         }
@@ -813,7 +968,7 @@ impl QuickLookView {
                         return;
                     }
                     self.siblings = SiblingList::from_path(&p);
-                    self.zoom_percent = 100;
+                    self.pan_zoom.reset();
                     self.start_load(&p, 0, cx);
                     cx.notify();
                 }
@@ -823,7 +978,7 @@ impl QuickLookView {
                     }
                     if p != self.siblings.current_path() {
                         self.siblings = SiblingList::from_path(&p);
-                        self.zoom_percent = 100;
+                        self.pan_zoom.reset();
                         self.start_load(&p, 0, cx);
                         cx.notify();
                     }
@@ -833,8 +988,30 @@ impl QuickLookView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let cmd_mod = event.keystroke.modifiers.alt
+            || event.keystroke.modifiers.control
+            || event.keystroke.modifiers.platform;
         match event.keystroke.key.as_str() {
-            "space" | "escape" => self.quit_cleanly(cx),
+            "space" => self.quit_cleanly(cx),
+            "escape" => {
+                if self.open_with_open {
+                    self.open_with_open = false;
+                    cx.notify();
+                } else if window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                    cx.notify();
+                } else {
+                    self.quit_cleanly(cx);
+                }
+            }
+            "f" if !cmd_mod => {
+                self.open_with_open = false;
+                window.toggle_fullscreen();
+                cx.notify();
+            }
+            "c" if cmd_mod => {
+                self.copy_current(cx);
+            }
             "up" => {
                 self.step_sibling(-1, cx);
                 self.sync_window_title(window);
@@ -907,18 +1084,26 @@ impl QuickLookView {
                 }
                 cx.notify();
             }
-            "enter" => self.open_current(cx),
+            "enter" => {
+                if event.keystroke.modifiers.alt {
+                    self.open_with_open = false;
+                    window.toggle_fullscreen();
+                    cx.notify();
+                } else {
+                    self.open_current(cx);
+                }
+            }
             _ => match event.keystroke.key_char.as_deref() {
-                Some("+") | Some("=") => {
-                    self.zoom_percent = step_zoom(self.zoom_percent, 1);
+                Some("+") | Some("=") if self.is_zoomable_active() => {
+                    self.apply_zoom_step(1);
                     cx.notify();
                 }
-                Some("-") => {
-                    self.zoom_percent = step_zoom(self.zoom_percent, -1);
+                Some("-") if self.is_zoomable_active() => {
+                    self.apply_zoom_step(-1);
                     cx.notify();
                 }
-                Some("0") => {
-                    self.zoom_percent = 100;
+                Some("0") if self.is_zoomable_active() => {
+                    self.reset_zoom();
                     cx.notify();
                 }
                 _ => {}
@@ -927,10 +1112,28 @@ impl QuickLookView {
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let dy = match event.delta {
-            ScrollDelta::Lines(p) => p.y,
-            ScrollDelta::Pixels(p) => f32::from(p.y) / 24.0,
+        let (dx, dy) = match event.delta {
+            ScrollDelta::Lines(p) => (p.x, p.y),
+            ScrollDelta::Pixels(p) => (f32::from(p.x) / 24.0, f32::from(p.y) / 24.0),
         };
+        let zoom_mod =
+            event.modifiers.control || event.modifiers.alt || event.modifiers.platform;
+        if zoom_mod && self.is_zoomable_active() {
+            if dy > 0.05 {
+                self.apply_zoom_step(1);
+                cx.notify();
+            } else if dy < -0.05 {
+                self.apply_zoom_step(-1);
+                cx.notify();
+            }
+            return;
+        }
+        if self.is_zoomable_active() && self.pan_zoom.can_pan() {
+            if self.pan_zoom.scroll_pan(dx * 36.0, dy * 36.0) {
+                cx.notify();
+            }
+            return;
+        }
         if dy > 0.1 {
             self.scrollbar.scroll_by(-3);
             cx.notify();
@@ -967,6 +1170,15 @@ impl QuickLookView {
             cx.notify();
             return;
         }
+        if self.pan_zoom.is_dragging() {
+            if self
+                .pan_zoom
+                .drag_to(f32::from(event.position.x), f32::from(event.position.y))
+            {
+                cx.notify();
+            }
+            return;
+        }
         if self.scrollbar.is_dragging() {
             let y = f32::from(event.position.y);
             if self.scrollbar.drag_to(y, self.last_track_travel) {
@@ -984,6 +1196,10 @@ impl QuickLookView {
         if self.media_controls.scrubbing_timeline || self.media_controls.dragging_volume {
             self.media_controls.scrubbing_timeline = false;
             self.media_controls.dragging_volume = false;
+            cx.notify();
+        }
+        if self.pan_zoom.is_dragging() {
+            self.pan_zoom.end_drag();
             cx.notify();
         }
         if self.scrollbar.is_dragging() {
@@ -1549,8 +1765,9 @@ impl QuickLookView {
         handle: Arc<RenderImage>,
         sheet_bg: u32,
         vp_dims: (f32, f32),
+        allow_upscale_fit: bool,
+        cx: &mut Context<Self>,
     ) -> gpui::Div {
-        const SCROLL_STEP_PX: f32 = 24.0;
         let (img_w, img_h) = img_dims;
         let (vp_w, vp_h) = vp_dims;
         let mat_bg = if self.theme.is_dark() {
@@ -1559,47 +1776,152 @@ impl QuickLookView {
             0xeaeaea
         };
         let border_col = tint_color(self.theme.panel_bg, B_DARKEN_2_TINT);
-        let avail_w = (vp_w - 48.0).max(160.0);
-        let avail_h = (vp_h - 32.0).max(160.0);
-        let fit = (avail_w / (img_w.max(1) as f32))
-            .min(avail_h / (img_h.max(1) as f32))
-            .min(1.0);
-        let scale = fit * (self.zoom_percent as f32 / 100.0);
+        let inner_w = (vp_w - 22.0).max(160.0);
+        let inner_h = (vp_h - 10.0).max(160.0);
+        let avail_w = (inner_w - 24.0).max(120.0);
+        let avail_h = (inner_h - 24.0).max(120.0);
+        let raw_fit = (avail_w / (img_w.max(1) as f32)).min(avail_h / (img_h.max(1) as f32));
+        let fit = if allow_upscale_fit {
+            raw_fit
+        } else {
+            raw_fit.min(1.0)
+        };
+        let scale = fit * (self.pan_zoom.zoom_percent as f32 / 100.0);
         let draw_w = ((img_w as f32) * scale).max(32.0);
         let draw_h = ((img_h as f32) * scale).max(32.0);
-        let sheet = div()
+
+        self.scrollbar.update_bounds(0, 1);
+        self.pan_zoom
+            .update_bounds(draw_w + 24.0, draw_h + 24.0, inner_w, inner_h);
+
+        let mut sheet = div()
             .flex_shrink_0()
             .bg(rgb(sheet_bg))
             .border_1()
             .border_color(rgb(border_col))
             .child(img(handle).w(px(draw_w)).h(px(draw_h)));
 
-        let content_h = draw_h + 24.0;
-        if content_h > vp_h {
-            let total_steps = (content_h / SCROLL_STEP_PX).ceil() as usize;
-            let visible_steps = (vp_h / SCROLL_STEP_PX).floor().max(1.0) as usize;
-            self.scrollbar.update_bounds(total_steps, visible_steps);
-            let scroll_y = (self.scrollbar.offset as f32) * SCROLL_STEP_PX;
-            div()
-                .size_full()
-                .bg(rgb(mat_bg))
-                .flex()
-                .flex_row()
-                .justify_center()
-                .items_start()
-                .overflow_hidden()
-                .child(sheet.mt(px(12.0 - scroll_y)))
-        } else {
-            self.scrollbar.update_bounds(0, 1);
-            div()
-                .size_full()
-                .bg(rgb(mat_bg))
-                .flex()
-                .items_center()
-                .justify_center()
-                .overflow_hidden()
-                .child(sheet)
+        if self.pan_zoom.can_pan() {
+            sheet = sheet
+                .left(px(self.pan_zoom.pan_x))
+                .top(px(self.pan_zoom.pan_y));
         }
+
+        div()
+            .size_full()
+            .bg(rgb(mat_bg))
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _win, cx| {
+                    this.open_with_open = false;
+                    if this
+                        .pan_zoom
+                        .begin_drag(f32::from(ev.position.x), f32::from(ev.position.y))
+                    {
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(sheet)
+    }
+
+    fn render_open_with_menu(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let m = self.theme.metrics();
+        let is_dark = self.theme.is_dark();
+        let menu_bg = if is_dark {
+            tint_color(self.theme.panel_bg, 0.90)
+        } else {
+            tint_color(self.theme.panel_bg, 0.96)
+        };
+        let border_col = tint_color(self.theme.panel_bg, B_DARKEN_3_TINT);
+        let muted_fg = tint_color(self.theme.panel_text, 0.58);
+        let sel_bg = self.theme.list_selected_bg;
+        let sel_fg = self.theme.list_selected_text;
+
+        let mut menu = div()
+            .absolute()
+            .top(px(48.0))
+            .right(px(12.0))
+            .min_w(px(210.0))
+            .max_w(px(280.0))
+            .bg(rgb(menu_bg))
+            .border_1()
+            .border_color(rgb(border_col))
+            .rounded(px(3.0))
+            .shadow_md()
+            .py(px(4.0))
+            .flex()
+            .flex_col()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_this, _ev, _win, cx| {
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .text_size(px(m.sub_font))
+                    .text_color(rgb(muted_fg))
+                    .child(self.catalog.tr("Open With…").to_string()),
+            )
+            .child(div().my(px(2.0)).child(renku_separator(&self.theme)));
+
+        if self.supporting_apps.is_empty() {
+            menu = menu.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .text_size(px(m.plain_font))
+                    .text_color(rgb(muted_fg))
+                    .child(self.catalog.tr("No other apps available").to_string()),
+            );
+        } else {
+            let apps = self.supporting_apps.clone();
+            for app in apps {
+                let icon = self.icons.get_or_load(&app.app_path, 16);
+                let sig = app.signature.clone();
+                menu = menu.child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(m.plain_font))
+                        .text_color(rgb(self.theme.panel_text))
+                        .hover(move |s| s.bg(rgb(sel_bg)).text_color(rgb(sel_fg)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _win, cx| {
+                                cx.stop_propagation();
+                                this.open_with_selected(&sig, cx);
+                            }),
+                        )
+                        .child(render_icon_slot(
+                            icon,
+                            16.0,
+                            self.theme.control_highlight,
+                            "A",
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(app.name),
+                        ),
+                );
+            }
+        }
+        menu
     }
 
     fn render_loading_stage(&mut self, loading_path: &Path, started_at: Instant) -> gpui::Div {
@@ -1769,6 +2091,8 @@ impl QuickLookView {
                         handle,
                         self.theme.doc_bg,
                         (vp_w, vp_h),
+                        false,
+                        cx,
                     )
                 } else {
                     self.scrollbar.update_bounds(0, 1);
@@ -1791,6 +2115,8 @@ impl QuickLookView {
                         handle,
                         self.theme.doc_bg,
                         (vp_w, vp_h),
+                        false,
+                        cx,
                     )
                 } else {
                     self.scrollbar.update_bounds(0, 1);
@@ -1817,6 +2143,8 @@ impl QuickLookView {
                         handle,
                         self.theme.doc_bg,
                         (vp_w, vp_h),
+                        false,
+                        cx,
                     )
                 } else {
                     self.scrollbar.update_bounds(0, 1);
@@ -1836,6 +2164,8 @@ impl QuickLookView {
                         handle,
                         self.theme.doc_bg,
                         (vp_w, vp_h),
+                        false,
+                        cx,
                     )
                 } else {
                     self.scrollbar.update_bounds(0, 1);
@@ -1874,6 +2204,8 @@ impl QuickLookView {
                         handle,
                         0xffffff,
                         (vp_w, vp_h),
+                        true,
+                        cx,
                     )
                 } else {
                     self.scrollbar.update_bounds(0, 1);
@@ -2430,6 +2762,7 @@ impl Render for QuickLookView {
         };
 
         let mut right_controls = div().flex().flex_row().items_center().gap(px(6.0));
+        let has_view_controls = has_source_toggle || has_multi_page || is_zoomable;
         if has_source_toggle {
             let toggle_label = if self.show_source {
                 self.catalog.tr("Preview").to_string()
@@ -2448,68 +2781,155 @@ impl Render for QuickLookView {
             ));
         }
         if has_multi_page {
-            right_controls = right_controls
-                .child(renku_button(
-                    &self.theme,
-                    "<",
-                    ButtonStyle::Compact,
-                    cx.listener(|this, _ev, _win, cx| {
-                        this.step_pdf_page(-1, cx);
-                        cx.notify();
-                    }),
-                ))
-                .child(renku_button(
-                    &self.theme,
-                    ">",
-                    ButtonStyle::Compact,
-                    cx.listener(|this, _ev, _win, cx| {
-                        this.step_pdf_page(1, cx);
-                        cx.notify();
-                    }),
-                ));
+            right_controls = right_controls.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(render_compact_tool_button(
+                        &self.theme,
+                        28.0,
+                        div().child("<"),
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.step_pdf_page(-1, cx);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(render_compact_tool_button(
+                        &self.theme,
+                        28.0,
+                        div().child(">"),
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.step_pdf_page(1, cx);
+                            cx.notify();
+                        }),
+                    )),
+            );
         }
         if is_zoomable {
-            right_controls = right_controls
-                .child(renku_button(
-                    &self.theme,
-                    "-",
-                    ButtonStyle::Compact,
-                    cx.listener(|this, _ev, _win, cx| {
-                        this.zoom_percent = step_zoom(this.zoom_percent, -1);
-                        cx.notify();
-                    }),
-                ))
-                .child(renku_button(
-                    &self.theme,
-                    format!("{}%", self.zoom_percent),
-                    ButtonStyle::Compact,
-                    cx.listener(|this, _ev, _win, cx| {
-                        this.zoom_percent = 100;
-                        cx.notify();
-                    }),
-                ))
-                .child(renku_button(
-                    &self.theme,
-                    "+",
-                    ButtonStyle::Compact,
-                    cx.listener(|this, _ev, _win, cx| {
-                        this.zoom_percent = step_zoom(this.zoom_percent, 1);
-                        cx.notify();
-                    }),
-                ));
+            right_controls = right_controls.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(render_compact_tool_button(
+                        &self.theme,
+                        28.0,
+                        div().child("-"),
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.apply_zoom_step(-1);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(render_compact_tool_button(
+                        &self.theme,
+                        50.0,
+                        div().child(format!("{}%", self.pan_zoom.zoom_percent)),
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.reset_zoom();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(render_compact_tool_button(
+                        &self.theme,
+                        28.0,
+                        div().child("+"),
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.apply_zoom_step(1);
+                            cx.notify();
+                        }),
+                    )),
+            );
         }
-        right_controls = right_controls.child(renku_button(
-            &self.theme,
-            primary_label,
-            ButtonStyle::Default,
-            cx.listener(|this, _ev, _win, cx| this.open_current(cx)),
-        ));
+        if has_view_controls {
+            right_controls = right_controls.child(
+                div()
+                    .w(px(1.0))
+                    .h(px(18.0))
+                    .mx(px(1.0))
+                    .bg(rgb(tint_color(self.theme.panel_bg, B_DARKEN_2_TINT))),
+            );
+        }
+        let copy_label = if self.is_copied_active() {
+            self.catalog.tr("Copied").to_string()
+        } else {
+            self.catalog.tr("Copy").to_string()
+        };
+        let fs_label = if window.is_fullscreen() {
+            self.catalog.tr("Exit Fullscreen").to_string()
+        } else {
+            self.catalog.tr("Fullscreen").to_string()
+        };
+        right_controls = right_controls
+            .child(renku_button(
+                &self.theme,
+                copy_label,
+                ButtonStyle::Compact,
+                cx.listener(|this, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    this.copy_current(cx);
+                }),
+            ))
+            .child(renku_button(
+                &self.theme,
+                fs_label,
+                ButtonStyle::Compact,
+                cx.listener(|this, _ev, win, cx| {
+                    cx.stop_propagation();
+                    this.open_with_open = false;
+                    win.toggle_fullscreen();
+                    cx.notify();
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(renku_button(
+                        &self.theme,
+                        primary_label,
+                        ButtonStyle::Default,
+                        cx.listener(|this, _ev, _win, cx| this.open_current(cx)),
+                    ))
+                    .child(render_compact_tool_button(
+                        &self.theme,
+                        26.0,
+                        render_down_chevron(self.theme.control_text),
+                        cx.listener(|this, _ev, _win, cx| {
+                            cx.stop_propagation();
+                            this.toggle_open_with_menu();
+                            cx.notify();
+                        }),
+                    )),
+            );
 
         let viewport = self.render_viewport(vp_w, vp_h, show_loading, cx);
+        let open_with_overlay = self
+            .open_with_open
+            .then(|| self.render_open_with_menu(cx));
 
-        div()
+        let mut root = div()
+            .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _win, cx| {
+                    if this.open_with_open {
+                        this.open_with_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .size_full()
@@ -2641,8 +3061,107 @@ impl Render for QuickLookView {
                                     ),
                             )
                     }),
-            )
+            );
+        if let Some(menu) = open_with_overlay {
+            root = root.child(menu);
+        }
+        root
     }
+}
+
+fn render_compact_tool_button<F>(
+    theme: &HaikuTheme,
+    width_px: f32,
+    content: gpui::Div,
+    on_click: F,
+) -> gpui::Div
+where
+    F: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+{
+    let m = theme.metrics();
+    let h = (m.sub_font + 13.0).ceil();
+    let frame_tl = tint_color(theme.panel_bg, 1.33);
+    let frame_br = tint_color(theme.panel_bg, 1.47);
+    let is_dark = theme.is_dark();
+    let bevel_tl = if is_dark {
+        tint_color(theme.control_bg, 0.78)
+    } else {
+        0xf8f8f8
+    };
+    let bevel_br = if is_dark {
+        tint_color(theme.control_bg, 1.24)
+    } else {
+        0xc6c6c6
+    };
+    let fill_top = tint_color(theme.control_bg, if is_dark { 0.88 } else { 0.68 });
+    let fill_bot = tint_color(theme.control_bg, 1.01);
+
+    div()
+        .w(px(width_px))
+        .h(px(h))
+        .flex_shrink_0()
+        .bg(rgb(fill_bot))
+        .border_t_1()
+        .border_l_1()
+        .border_color(rgb(frame_tl))
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, on_click)
+        .child(
+            div()
+                .size_full()
+                .border_b_1()
+                .border_r_1()
+                .border_color(rgb(frame_br))
+                .child(
+                    div()
+                        .size_full()
+                        .border_b_1()
+                        .border_r_1()
+                        .border_color(rgb(bevel_br))
+                        .child(
+                            div()
+                                .size_full()
+                                .border_t_1()
+                                .border_l_1()
+                                .border_color(rgb(bevel_tl))
+                                .relative()
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(0.0))
+                                        .left(px(0.0))
+                                        .w_full()
+                                        .h(px((h - 4.0) * 0.5))
+                                        .bg(rgb(fill_top)),
+                                )
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .relative()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(m.sub_font))
+                                        .text_color(rgb(theme.control_text))
+                                        .child(content),
+                                ),
+                        ),
+                ),
+        )
+}
+
+/// Pixel-exact Haiku downward popup triangle (7/5/3/1 px) with zero font glyph dependency.
+fn render_down_chevron(color: u32) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .mt(px(1.0))
+        .child(div().w(px(7.0)).h(px(1.0)).bg(rgb(color)))
+        .child(div().w(px(5.0)).h(px(1.0)).bg(rgb(color)))
+        .child(div().w(px(3.0)).h(px(1.0)).bg(rgb(color)))
+        .child(div().w(px(1.0)).h(px(1.0)).bg(rgb(color)))
 }
 
 fn style_inline_word(
@@ -2683,22 +3202,23 @@ mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
 
-    fn make_key(name: &str, size: u64, page: usize) -> RenderImageCacheKey {
+    fn make_key(name: &str, size: u64, page: usize, render_dim: u32) -> RenderImageCacheKey {
         RenderImageCacheKey {
             path: PathBuf::from(name),
             size_bytes: size,
             modified: Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
             page,
+            render_dim,
         }
     }
 
     #[test]
     fn render_image_cache_reuses_handles_and_returns_lru_evictions_for_atlas_drop() {
         let mut cache: BoundedImageCache<u32> = BoundedImageCache::new(3);
-        let k1 = make_key("/a.pdf", 100, 0);
-        let k2 = make_key("/a.pdf", 100, 1);
-        let k3 = make_key("/a.pdf", 100, 2);
-        let k4 = make_key("/b.pdf", 200, 0);
+        let k1 = make_key("/a.pdf", 100, 0, 1400);
+        let k2 = make_key("/a.pdf", 100, 1, 1400);
+        let k3 = make_key("/a.pdf", 100, 2, 1400);
+        let k4 = make_key("/b.pdf", 200, 0, 1400);
 
         assert_eq!(cache.insert(k1.clone(), 10), None);
         assert_eq!(cache.insert(k2.clone(), 20), None);
@@ -2714,9 +3234,11 @@ mod tests {
         assert_eq!(cache.get(&k3), Some(30));
         assert_eq!(cache.get(&k4), Some(40));
 
-        // File size change produces a distinct cache key (no stale image reuse).
-        let k1_modified = make_key("/a.pdf", 101, 0);
+        // File size change or higher-res PDF zoom tier produces a distinct cache key.
+        let k1_modified = make_key("/a.pdf", 101, 0, 1400);
+        let k1_zoomed = make_key("/a.pdf", 100, 0, 1950);
         assert_eq!(cache.get(&k1_modified), None);
+        assert_eq!(cache.get(&k1_zoomed), None);
     }
 
     #[test]

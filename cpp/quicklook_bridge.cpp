@@ -15,16 +15,20 @@
 #include <Application.h>
 #include <Bitmap.h>
 #include <BitmapStream.h>
+#include <Clipboard.h>
+#include <DataIO.h>
 #include <Entry.h>
 #include <File.h>
 #include <Locker.h>
 #include <Message.h>
 #include <MessageFilter.h>
 #include <Messenger.h>
+#include <MimeType.h>
 #include <Node.h>
 #include <NodeInfo.h>
 #include <OS.h>
 #include <Path.h>
+#include <Roster.h>
 #include <TranslatorRoster.h>
 #include <TypeConstants.h>
 #include <fs_attr.h>
@@ -36,6 +40,7 @@
 #include <cstring>
 #include <deque>
 #include <new>
+#include <set>
 #include <string>
 
 extern "C" {
@@ -448,6 +453,158 @@ renku_ql_select_in_tracker(const char* path)
 	setSel.AddRef("data", &fileRef);
 	return windowMessenger.SendMessage(&setSel, static_cast<BHandler*>(nullptr),
 		50000) == B_OK ? 0 : -8;
+}
+
+int32_t
+renku_ql_list_supporting_apps(const char* path, char* out_buf, uint32_t out_cap)
+{
+	if (out_buf != nullptr && out_cap > 0)
+		out_buf[0] = '\0';
+	if (be_app == nullptr || be_roster == nullptr || path == nullptr
+		|| out_buf == nullptr || out_cap == 0) {
+		return -1;
+	}
+
+	char mimeBuf[B_MIME_TYPE_LENGTH] = {};
+	BNode node(path);
+	if (node.InitCheck() == B_OK) {
+		BNodeInfo info(&node);
+		if (info.InitCheck() == B_OK)
+			info.GetType(mimeBuf);
+	}
+	if (mimeBuf[0] == '\0') {
+		BMimeType guessed;
+		entry_ref ref;
+		if (get_ref_for_path(path, &ref) == B_OK
+			&& BMimeType::GuessMimeType(&ref, &guessed) == B_OK
+			&& guessed.IsValid()) {
+			strlcpy(mimeBuf, guessed.Type(), sizeof(mimeBuf));
+		} else if (BMimeType::GuessMimeType(path, &guessed) == B_OK
+			&& guessed.IsValid()) {
+			strlcpy(mimeBuf, guessed.Type(), sizeof(mimeBuf));
+		}
+	}
+	if (mimeBuf[0] == '\0')
+		return 0;
+
+	BMimeType mime(mimeBuf);
+	if (!mime.IsValid())
+		return 0;
+
+	BMessage appsMsg;
+	if (mime.GetSupportingApps(&appsMsg) != B_OK)
+		return 0;
+
+	std::string accum;
+	std::set<std::string> seen;
+	const char* sig = nullptr;
+	int count = 0;
+	for (int32 i = 0; count < 10 && appsMsg.FindString("applications", i, &sig) == B_OK; ++i) {
+		if (sig == nullptr || sig[0] == '\0')
+			continue;
+		if (std::strcmp(sig, "application/x-vnd.RenkuOS-QuickLook") == 0)
+			continue;
+		if (!seen.insert(sig).second)
+			continue;
+
+		entry_ref appRef;
+		if (be_roster->FindApp(sig, &appRef) != B_OK)
+			continue;
+		BPath appPath(&appRef);
+		if (appPath.InitCheck() != B_OK || appPath.Path() == nullptr)
+			continue;
+		BEntry appEntry(&appRef, true);
+		char appName[B_FILE_NAME_LENGTH] = {};
+		if (appEntry.InitCheck() != B_OK || appEntry.GetName(appName) != B_OK
+			|| appName[0] == '\0') {
+			strlcpy(appName, appPath.Leaf(), sizeof(appName));
+		}
+		std::string line = std::string(appName) + "\t" + sig + "\t" + appPath.Path() + "\n";
+		if (accum.size() + line.size() + 1 >= out_cap)
+			break;
+		accum += line;
+		++count;
+	}
+
+	strlcpy(out_buf, accum.c_str(), out_cap);
+	return count;
+}
+
+int32_t
+renku_ql_open_with_app(const char* app_sig, const char* file_path)
+{
+	if (be_app == nullptr || be_roster == nullptr || app_sig == nullptr
+		|| app_sig[0] == '\0' || file_path == nullptr || file_path[0] == '\0') {
+		return -1;
+	}
+	entry_ref ref;
+	if (get_ref_for_path(file_path, &ref) != B_OK)
+		return -2;
+	BMessage refsMsg(B_REFS_RECEIVED);
+	refsMsg.AddRef("refs", &ref);
+	status_t st = be_roster->Launch(app_sig, &refsMsg);
+	return (st == B_OK || st == B_ALREADY_RUNNING) ? 0 : -3;
+}
+
+int32_t
+renku_ql_copy_image_bgra(const uint8_t* bgra, uint32_t width, uint32_t height)
+{
+	if (be_app == nullptr || be_clipboard == nullptr || bgra == nullptr
+		|| width == 0 || height == 0 || width > kMaxPreviewDim
+		|| height > kMaxPreviewDim) {
+		return -1;
+	}
+
+	BBitmap bitmap(BRect(0, 0, static_cast<float>(width - 1),
+		static_cast<float>(height - 1)), B_RGBA32);
+	if (bitmap.InitCheck() != B_OK || bitmap.Bits() == nullptr)
+		return -2;
+
+	int32 dstStride = bitmap.BytesPerRow();
+	uint32_t srcStride = width * 4U;
+	if (dstStride < static_cast<int32>(srcStride)
+		|| static_cast<size_t>(bitmap.BitsLength())
+			< static_cast<size_t>(dstStride) * static_cast<size_t>(height)) {
+		return -3;
+	}
+	uint8_t* dst = static_cast<uint8_t*>(bitmap.Bits());
+	for (uint32_t y = 0; y < height; ++y) {
+		std::memcpy(dst + static_cast<size_t>(y) * static_cast<size_t>(dstStride),
+			bgra + static_cast<size_t>(y) * static_cast<size_t>(srcStride),
+			srcStride);
+	}
+
+	if (!be_clipboard->Lock())
+		return -4;
+
+	status_t st = be_clipboard->Clear();
+	if (st == B_OK) {
+		BMessage* clip = be_clipboard->Data();
+		if (clip != nullptr) {
+			BMessage archived;
+			if (bitmap.Archive(&archived) == B_OK)
+				clip->AddMessage("be:bitmap", &archived);
+
+			// Also attach PNG bytes via BTranslatorRoster for web/cross-app paste.
+			BTranslatorRoster* roster = BTranslatorRoster::Default();
+			if (roster != nullptr) {
+				BBitmapStream inStream(&bitmap);
+				BMallocIO pngOut;
+				if (roster->Translate(&inStream, nullptr, nullptr, &pngOut,
+						B_PNG_FORMAT) == B_OK && pngOut.BufferLength() > 0) {
+					clip->AddData("image/png", B_MIME_TYPE, pngOut.Buffer(),
+						pngOut.BufferLength());
+				}
+				BBitmap* detached = nullptr;
+				inStream.DetachBitmap(&detached);
+			}
+			st = be_clipboard->Commit();
+		} else {
+			st = B_ERROR;
+		}
+	}
+	be_clipboard->Unlock();
+	return st == B_OK ? 0 : -5;
 }
 
 } // extern "C"

@@ -61,6 +61,20 @@ mod sys {
         ) -> i32;
         pub fn renku_ql_ipc_remove();
         pub fn renku_ql_select_in_tracker(path: *const c_char) -> i32;
+        pub fn renku_ql_list_supporting_apps(
+            path: *const c_char,
+            out_buf: *mut c_char,
+            out_cap: u32,
+        ) -> i32;
+        pub fn renku_ql_open_with_app(
+            app_sig: *const c_char,
+            file_path: *const c_char,
+        ) -> i32;
+        pub fn renku_ql_copy_image_bgra(
+            bgra: *const u8,
+            width: u32,
+            height: u32,
+        ) -> i32;
     }
 }
 
@@ -263,6 +277,107 @@ pub fn select_in_tracker(path: &Path) -> bool {
     }
 }
 
+/// Native Haiku application descriptor returned by `BMimeType::GetSupportingApps`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupportingApp {
+    pub name: String,
+    pub signature: String,
+    pub app_path: PathBuf,
+}
+
+pub fn parse_supporting_apps(raw: &str) -> Vec<SupportingApp> {
+    raw.lines()
+        .filter_map(|line| {
+            let mut cols = line.splitn(3, '\t');
+            let name = cols.next()?.trim();
+            let sig = cols.next()?.trim();
+            let path = cols.next()?.trim();
+            if name.is_empty() || sig.is_empty() || path.is_empty() {
+                None
+            } else {
+                Some(SupportingApp {
+                    name: name.to_string(),
+                    signature: sig.to_string(),
+                    app_path: PathBuf::from(path),
+                })
+            }
+        })
+        .collect()
+}
+
+/// Queries installed RenkuOS/Haiku apps capable of opening `path`.
+pub fn list_supporting_apps(path: &Path) -> Vec<SupportingApp> {
+    #[cfg(target_os = "haiku")]
+    {
+        use std::ffi::CString;
+        use std::os::raw::c_char;
+
+        let Ok(c_path) = CString::new(path.to_string_lossy().as_bytes()) else {
+            return Vec::new();
+        };
+        let mut buf = vec![0u8; 4096];
+        // SAFETY: `c_path` is NUL-terminated and `buf` matches `out_cap`.
+        let count = unsafe {
+            sys::renku_ql_list_supporting_apps(
+                c_path.as_ptr(),
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len() as u32,
+            )
+        };
+        if count <= 0 {
+            return Vec::new();
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let text = String::from_utf8_lossy(&buf[..end]);
+        return parse_supporting_apps(&text);
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = path;
+        Vec::new()
+    }
+}
+
+/// Launches `app_sig` to open `file_path` via Haiku's `BRoster`.
+pub fn open_with_app(app_sig: &str, file_path: &Path) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        use std::ffi::CString;
+        let (Ok(csig), Ok(cpath)) = (
+            CString::new(app_sig.as_bytes()),
+            CString::new(file_path.to_string_lossy().as_bytes()),
+        ) else {
+            return false;
+        };
+        // SAFETY: both strings are valid NUL-terminated C strings.
+        unsafe { sys::renku_ql_open_with_app(csig.as_ptr(), cpath.as_ptr()) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = (app_sig, file_path);
+        false
+    }
+}
+
+/// Copies a decoded BGRA image to Haiku's `be_clipboard` (`be:bitmap` + `image/png`).
+pub fn copy_image_to_clipboard(img: &DecodedImage) -> bool {
+    let expected = (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if img.width == 0 || img.height == 0 || expected.is_none_or(|n| img.bgra.len() < n) {
+        return false;
+    }
+    #[cfg(target_os = "haiku")]
+    {
+        // SAFETY: `img.bgra` holds at least `width * height * 4` valid bytes.
+        unsafe { sys::renku_ql_copy_image_bgra(img.bgra.as_ptr(), img.width, img.height) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        false
+    }
+}
+
 /// Suppresses delayed Tracker `'qlup'` selection echoes triggered by Quick Look's
 /// own `select_in_tracker()` calls (preventing rapid Up/Down stepping from bouncing back).
 #[derive(Default)]
@@ -327,6 +442,26 @@ mod tests {
                 ("META:author".to_string(), "Renku".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn parses_supporting_apps_lines_and_validates_image_copy_bounds() {
+        let raw = "ShowImage\tapplication/x-vnd.Haiku-ShowImage\t/boot/system/apps/ShowImage\n\
+                   WebPositive\tapplication/x-vnd.Haiku-WebPositive\t/boot/system/apps/WebPositive\n\
+                   BADLINE\n";
+        let apps = parse_supporting_apps(raw);
+        assert_eq!(apps.len(), 2);
+        assert_eq!(apps[0].name, "ShowImage");
+        assert_eq!(apps[0].signature, "application/x-vnd.Haiku-ShowImage");
+        assert_eq!(apps[1].app_path, PathBuf::from("/boot/system/apps/WebPositive"));
+
+        let bad_img = DecodedImage {
+            width: 10,
+            height: 10,
+            bgra: vec![0; 4],
+            translator_name: String::new(),
+        };
+        assert!(!copy_image_to_clipboard(&bad_img));
     }
 
     #[test]
