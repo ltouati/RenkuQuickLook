@@ -1,0 +1,769 @@
+// Copyright 2026, RenkuOS Contributors.
+// SPDX-License-Identifier: MIT
+
+//! Native RenkuOS Media Kit (`BMediaFile` / `BMediaTrack` / `BSoundPlayer`)
+//! audio & video playback controller, timestamp formatting, playback controls
+//! state machine, and pure-Rust embedded cover-art extractor (ID3v2 / FLAC).
+
+use crate::bridge::{DecodedImage, rgba_to_bgra_in_place};
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+/// Maximum video frame edge length decoded for Quick Look playback (`1024×576` for 16:9).
+pub const MAX_VIDEO_FRAME_DIM: u32 = 1024;
+/// Maximum embedded album cover edge length (`512×512`).
+pub const MAX_COVER_ART_DIM: u32 = 512;
+/// Maximum bytes scanned for embedded ID3v2 / FLAC cover art (4 MiB).
+const MAX_COVER_SCAN_BYTES: usize = 4 * 1024 * 1024;
+/// Standard skip interval in microseconds (15 seconds).
+pub const SKIP_INTERVAL_US: i64 = 15_000_000;
+
+const SPEED_STEPS: &[f32] = &[1.0, 1.25, 1.5, 2.0, 0.5];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Audio,
+    Video,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MediaMetadata {
+    pub has_video: bool,
+    pub has_audio: bool,
+    pub duration_us: i64,
+    pub video_width: u32,
+    pub video_height: u32,
+    pub video_fps: f32,
+    pub audio_sample_rate: u32,
+    pub audio_channels: u32,
+    pub codec_summary: String,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+}
+
+impl MediaMetadata {
+    pub fn kind(&self, fallback_is_video: bool) -> MediaKind {
+        if self.has_video {
+            MediaKind::Video
+        } else if self.has_audio {
+            MediaKind::Audio
+        } else if fallback_is_video {
+            MediaKind::Video
+        } else {
+            MediaKind::Audio
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MediaPlaybackSnapshot {
+    pub position_us: i64,
+    pub duration_us: i64,
+    pub playing: bool,
+    pub finished: bool,
+    pub volume: f32,
+    pub rate: f32,
+    pub frame_generation: u64,
+    pub frame_width: u32,
+    pub frame_height: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaControlsState {
+    pub duration_us: i64,
+    pub position_us: i64,
+    pub playing: bool,
+    pub finished: bool,
+    pub volume: f32,
+    pub muted: bool,
+    last_nonzero_volume: f32,
+    speed_index: usize,
+    pub scrubbing_timeline: bool,
+    pub dragging_volume: bool,
+}
+
+impl MediaControlsState {
+    pub fn new(duration_us: i64) -> Self {
+        Self {
+            duration_us: duration_us.max(0),
+            position_us: 0,
+            playing: false,
+            finished: false,
+            volume: 1.0,
+            muted: false,
+            last_nonzero_volume: 1.0,
+            speed_index: 0,
+            scrubbing_timeline: false,
+            dragging_volume: false,
+        }
+    }
+
+    pub fn effective_volume(&self) -> f32 {
+        if self.muted {
+            0.0
+        } else {
+            self.volume.clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn set_volume(&mut self, v: f32) {
+        let clamped = if v.is_finite() { v.clamp(0.0, 1.0) } else { 1.0 };
+        self.volume = clamped;
+        if clamped > 0.005 {
+            self.muted = false;
+            self.last_nonzero_volume = clamped;
+        } else {
+            self.muted = true;
+        }
+    }
+
+    pub fn toggle_mute(&mut self) -> f32 {
+        if self.muted || self.volume <= 0.005 {
+            self.muted = false;
+            self.volume = self.last_nonzero_volume.clamp(0.1, 1.0);
+        } else {
+            self.last_nonzero_volume = self.volume.clamp(0.1, 1.0);
+            self.muted = true;
+        }
+        self.effective_volume()
+    }
+
+    pub fn speed_rate(&self) -> f32 {
+        SPEED_STEPS[self.speed_index % SPEED_STEPS.len()]
+    }
+
+    pub fn speed_label(&self) -> &'static str {
+        match self.speed_index % SPEED_STEPS.len() {
+            0 => "1×",
+            1 => "1.25×",
+            2 => "1.5×",
+            3 => "2×",
+            4 => "0.5×",
+            _ => "1×",
+        }
+    }
+
+    pub fn is_default_speed(&self) -> bool {
+        self.speed_index == 0
+    }
+
+    pub fn cycle_speed(&mut self) -> f32 {
+        self.speed_index = (self.speed_index + 1) % SPEED_STEPS.len();
+        self.speed_rate()
+    }
+
+    pub fn skip_target_us(&self, current_us: i64, delta_us: i64) -> i64 {
+        let dur = self.duration_us.max(0);
+        current_us.saturating_add(delta_us).clamp(0, dur)
+    }
+
+    pub fn progress_fraction(&self) -> f32 {
+        if self.duration_us <= 0 {
+            return 0.0;
+        }
+        (self.position_us.clamp(0, self.duration_us) as f64 / self.duration_us as f64) as f32
+    }
+}
+
+/// Maps a pointer x-coordinate onto `[0.0, 1.0]` across `[bar_left, bar_left + bar_width]`.
+pub fn scrub_fraction(pointer_x: f32, bar_left: f32, bar_width: f32) -> f32 {
+    if !pointer_x.is_finite() || !bar_left.is_finite() || !bar_width.is_finite() || bar_width <= 0.0
+    {
+        return 0.0;
+    }
+    ((pointer_x - bar_left) / bar_width).clamp(0.0, 1.0)
+}
+
+/// Formats microseconds as `MM:SS` (or `H:MM:SS` when >= 1 hour), matching the transport bar.
+pub fn format_media_timestamp(us: i64) -> String {
+    let total_secs = (us.max(0) / 1_000_000) as u64;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins:02}:{secs:02}")
+    }
+}
+
+/// Formats microseconds as compact `M:SS` (or `H:MM:SS`), matching `Duration : 0:02`.
+pub fn format_short_duration(us: i64) -> String {
+    let total_secs = (us.max(0) / 1_000_000) as u64;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{mins:02}:{secs:02}")
+    } else {
+        format!("{mins}:{secs:02}")
+    }
+}
+
+/// Extracts embedded album artwork from an MP3 (ID3v2 `APIC`) or FLAC (`PICTURE`) file.
+pub fn extract_embedded_cover_art(path: &Path) -> Option<DecodedImage> {
+    let mut file = File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.by_ref()
+        .take(MAX_COVER_SCAN_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    extract_embedded_cover_art_from_bytes(&buf)
+}
+
+pub fn extract_embedded_cover_art_from_bytes(data: &[u8]) -> Option<DecodedImage> {
+    let raw_img = extract_id3v2_apic(data).or_else(|| extract_flac_picture(data))?;
+    let dyn_img = image::load_from_memory(raw_img).ok()?;
+    let resized = if dyn_img.width() > MAX_COVER_ART_DIM || dyn_img.height() > MAX_COVER_ART_DIM {
+        dyn_img.thumbnail(MAX_COVER_ART_DIM, MAX_COVER_ART_DIM)
+    } else {
+        dyn_img
+    };
+    let rgba = resized.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut bgra = rgba.into_raw();
+    rgba_to_bgra_in_place(&mut bgra);
+    Some(DecodedImage {
+        width,
+        height,
+        bgra,
+        translator_name: "Embedded Artwork".to_string(),
+    })
+}
+
+fn decode_syncsafe_u32(b: [u8; 4]) -> usize {
+    (((b[0] & 0x7F) as usize) << 21)
+        | (((b[1] & 0x7F) as usize) << 14)
+        | (((b[2] & 0x7F) as usize) << 7)
+        | ((b[3] & 0x7F) as usize)
+}
+
+fn extract_id3v2_apic(data: &[u8]) -> Option<&[u8]> {
+    if data.len() < 10 || &data[0..3] != b"ID3" {
+        return None;
+    }
+    let major = data[3];
+    if major != 3 && major != 4 {
+        return None;
+    }
+    let flags = data[5];
+    let tag_size = decode_syncsafe_u32([data[6], data[7], data[8], data[9]]);
+    let tag_end = 10usize.saturating_add(tag_size).min(data.len());
+    let mut pos = 10usize;
+    if (flags & 0x40) != 0 && pos + 4 <= tag_end {
+        let ext_len = if major == 4 {
+            decode_syncsafe_u32([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+        } else {
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize
+                + 4
+        };
+        pos = pos.saturating_add(ext_len);
+    }
+
+    while pos + 10 <= tag_end {
+        let id = &data[pos..pos + 4];
+        if id == [0, 0, 0, 0] {
+            break;
+        }
+        let frame_size = if major == 4 {
+            decode_syncsafe_u32([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+        } else {
+            u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+                as usize
+        };
+        pos += 10;
+        if frame_size == 0 || pos + frame_size > tag_end {
+            break;
+        }
+        let body = &data[pos..pos + frame_size];
+        if id == b"APIC" && body.len() > 4 {
+            let encoding = body[0];
+            let rest = &body[1..];
+            let mime_end = rest.iter().position(|&b| b == 0)?;
+            // Skip MIME + NUL + picture_type (1 byte)
+            let after_type = mime_end.checked_add(2)?;
+            if after_type >= rest.len() {
+                return None;
+            }
+            let desc_and_img = &rest[after_type..];
+            let img_offset = if encoding == 1 || encoding == 2 {
+                // UTF-16 double-NUL terminator aligned to 2-byte code units
+                desc_and_img
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .position(|c| *c == [0, 0])
+                    .map(|idx| idx * 2 + 2)?
+            } else {
+                desc_and_img.iter().position(|&b| b == 0)? + 1
+            };
+            if img_offset < desc_and_img.len() {
+                return Some(&desc_and_img[img_offset..]);
+            }
+        }
+        pos += frame_size;
+    }
+    None
+}
+
+fn extract_flac_picture(data: &[u8]) -> Option<&[u8]> {
+    if data.len() < 8 || &data[0..4] != b"fLaC" {
+        return None;
+    }
+    let mut pos = 4usize;
+    while pos + 4 <= data.len() {
+        let hdr = data[pos];
+        let is_last = (hdr & 0x80) != 0;
+        let block_type = hdr & 0x7F;
+        let len = ((data[pos + 1] as usize) << 16)
+            | ((data[pos + 2] as usize) << 8)
+            | (data[pos + 3] as usize);
+        pos += 4;
+        if pos + len > data.len() {
+            break;
+        }
+        if block_type == 6 && len >= 32 {
+            let b = &data[pos..pos + len];
+            let mut off = 4usize; // skip picture_type
+            let mime_len = u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]) as usize;
+            off = off.checked_add(4)?.checked_add(mime_len)?;
+            if off + 4 > b.len() {
+                return None;
+            }
+            let desc_len = u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]) as usize;
+            off = off.checked_add(4)?.checked_add(desc_len)?.checked_add(16)?;
+            if off + 4 > b.len() {
+                return None;
+            }
+            let pic_len = u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]) as usize;
+            off += 4;
+            if pic_len > 0 && off + pic_len <= b.len() {
+                return Some(&b[off..off + pic_len]);
+            }
+        }
+        pos += len;
+        if is_last {
+            break;
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "haiku")]
+mod sys {
+    use std::ffi::c_void;
+    use std::os::raw::c_char;
+
+    #[repr(C)]
+    pub struct RenkuMediaInfo {
+        pub has_video: i32,
+        pub has_audio: i32,
+        pub duration_us: i64,
+        pub video_width: u32,
+        pub video_height: u32,
+        pub video_fps: f32,
+        pub audio_sample_rate: u32,
+        pub audio_channels: u32,
+        pub codec_summary: [c_char; 128],
+        pub title: [c_char; 256],
+        pub artist: [c_char; 256],
+    }
+
+    #[repr(C)]
+    pub struct RenkuMediaState {
+        pub position_us: i64,
+        pub duration_us: i64,
+        pub playing: i32,
+        pub finished: i32,
+        pub volume: f32,
+        pub rate: f32,
+        pub frame_generation: u64,
+        pub frame_width: u32,
+        pub frame_height: u32,
+    }
+
+    unsafe extern "C" {
+        pub fn renku_ql_media_open(
+            path: *const c_char,
+            max_video_dim: u32,
+            out_info: *mut RenkuMediaInfo,
+        ) -> *mut c_void;
+        pub fn renku_ql_media_close(handle: *mut c_void);
+        pub fn renku_ql_media_set_playing(handle: *mut c_void, playing: i32);
+        pub fn renku_ql_media_seek(handle: *mut c_void, target_us: i64);
+        pub fn renku_ql_media_set_volume(handle: *mut c_void, volume: f32);
+        pub fn renku_ql_media_set_rate(handle: *mut c_void, rate: f32);
+        pub fn renku_ql_media_poll_state(
+            handle: *mut c_void,
+            out_state: *mut RenkuMediaState,
+        ) -> i32;
+        pub fn renku_ql_media_copy_frame(
+            handle: *mut c_void,
+            last_gen: u64,
+            out_bgra: *mut u8,
+            out_cap: u32,
+            out_w: *mut u32,
+            out_h: *mut u32,
+            out_gen: *mut u64,
+        ) -> i32;
+        pub fn renku_ql_media_copy_artwork(
+            handle: *mut c_void,
+            out_bgra: *mut u8,
+            out_cap: u32,
+            out_w: *mut u32,
+            out_h: *mut u32,
+        ) -> i32;
+        pub fn renku_ql_media_shutdown_all_players();
+    }
+}
+
+/// Synchronously stops and destroys all live `BSoundPlayer` instances before
+/// `BApplication` / `BMediaRoster` teardown unmaps `BTimeSource`.
+pub fn shutdown_all_media() {
+    #[cfg(target_os = "haiku")]
+    unsafe {
+        sys::renku_ql_media_shutdown_all_players();
+    }
+}
+
+#[cfg(target_os = "haiku")]
+fn c_char_buf_to_string(buf: &[std::os::raw::c_char]) -> String {
+    let bytes: Vec<u8> = buf
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}
+
+/// RAII live Media Kit audio & video playback session.
+pub struct MediaSession {
+    #[cfg(target_os = "haiku")]
+    handle: *mut std::ffi::c_void,
+    pub info: MediaMetadata,
+    #[cfg(target_os = "haiku")]
+    last_frame_gen: u64,
+    #[cfg(target_os = "haiku")]
+    frame_scratch: Vec<u8>,
+}
+
+impl MediaSession {
+    pub fn open(path: &Path) -> Option<Self> {
+        #[cfg(target_os = "haiku")]
+        {
+            use std::ffi::CString;
+
+            let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
+            let mut raw_info = sys::RenkuMediaInfo {
+                has_video: 0,
+                has_audio: 0,
+                duration_us: 0,
+                video_width: 0,
+                video_height: 0,
+                video_fps: 0.0,
+                audio_sample_rate: 0,
+                audio_channels: 0,
+                codec_summary: [0; 128],
+                title: [0; 256],
+                artist: [0; 256],
+            };
+            // SAFETY: `c_path` is NUL-terminated and `raw_info` is valid writable storage.
+            let handle =
+                unsafe { sys::renku_ql_media_open(c_path.as_ptr(), MAX_VIDEO_FRAME_DIM, &mut raw_info) };
+            if handle.is_null() {
+                return None;
+            }
+            let title_s = c_char_buf_to_string(&raw_info.title);
+            let artist_s = c_char_buf_to_string(&raw_info.artist);
+            let info = MediaMetadata {
+                has_video: raw_info.has_video != 0,
+                has_audio: raw_info.has_audio != 0,
+                duration_us: raw_info.duration_us.max(0),
+                video_width: raw_info.video_width,
+                video_height: raw_info.video_height,
+                video_fps: raw_info.video_fps,
+                audio_sample_rate: raw_info.audio_sample_rate,
+                audio_channels: raw_info.audio_channels,
+                codec_summary: c_char_buf_to_string(&raw_info.codec_summary),
+                title: (!title_s.is_empty()).then_some(title_s),
+                artist: (!artist_s.is_empty()).then_some(artist_s),
+            };
+            Some(Self {
+                handle,
+                info,
+                last_frame_gen: 0,
+                frame_scratch: Vec::new(),
+            })
+        }
+        #[cfg(not(target_os = "haiku"))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    pub fn set_playing(&self, playing: bool) {
+        #[cfg(target_os = "haiku")]
+        unsafe {
+            sys::renku_ql_media_set_playing(self.handle, i32::from(playing));
+        }
+        #[cfg(not(target_os = "haiku"))]
+        let _ = playing;
+    }
+
+    pub fn seek_us(&self, target_us: i64) {
+        #[cfg(target_os = "haiku")]
+        unsafe {
+            sys::renku_ql_media_seek(self.handle, target_us.max(0));
+        }
+        #[cfg(not(target_os = "haiku"))]
+        let _ = target_us;
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        #[cfg(target_os = "haiku")]
+        unsafe {
+            sys::renku_ql_media_set_volume(self.handle, volume.clamp(0.0, 1.0));
+        }
+        #[cfg(not(target_os = "haiku"))]
+        let _ = volume;
+    }
+
+    pub fn set_rate(&self, rate: f32) {
+        #[cfg(target_os = "haiku")]
+        unsafe {
+            sys::renku_ql_media_set_rate(self.handle, rate.clamp(0.5, 2.0));
+        }
+        #[cfg(not(target_os = "haiku"))]
+        let _ = rate;
+    }
+
+    pub fn poll_state(&self) -> MediaPlaybackSnapshot {
+        #[cfg(target_os = "haiku")]
+        {
+            let mut st = sys::RenkuMediaState {
+                position_us: 0,
+                duration_us: self.info.duration_us,
+                playing: 0,
+                finished: 0,
+                volume: 1.0,
+                rate: 1.0,
+                frame_generation: 0,
+                frame_width: 0,
+                frame_height: 0,
+            };
+            // SAFETY: `self.handle` is live until `Drop`.
+            let rc = unsafe { sys::renku_ql_media_poll_state(self.handle, &mut st) };
+            if rc == 0 {
+                return MediaPlaybackSnapshot {
+                    position_us: st.position_us.max(0),
+                    duration_us: st.duration_us.max(0),
+                    playing: st.playing != 0,
+                    finished: st.finished != 0,
+                    volume: st.volume,
+                    rate: st.rate,
+                    frame_generation: st.frame_generation,
+                    frame_width: st.frame_width,
+                    frame_height: st.frame_height,
+                };
+            }
+        }
+        MediaPlaybackSnapshot::default()
+    }
+
+    /// Copies the latest decoded BGRA video frame only when a newer frame is available.
+    pub fn take_new_video_frame(&mut self) -> Option<DecodedImage> {
+        #[cfg(target_os = "haiku")]
+        {
+            let cap = (MAX_VIDEO_FRAME_DIM as usize) * (MAX_VIDEO_FRAME_DIM as usize) * 4;
+            if self.frame_scratch.len() < cap {
+                self.frame_scratch.resize(cap, 0);
+            }
+            let mut out_w: u32 = 0;
+            let mut out_h: u32 = 0;
+            let mut out_gen: u64 = 0;
+            // SAFETY: scratch buffer has `cap` writable bytes matching `out_cap`.
+            let rc = unsafe {
+                sys::renku_ql_media_copy_frame(
+                    self.handle,
+                    self.last_frame_gen,
+                    self.frame_scratch.as_mut_ptr(),
+                    cap as u32,
+                    &mut out_w,
+                    &mut out_h,
+                    &mut out_gen,
+                )
+            };
+            if rc == 1 && out_w > 0 && out_h > 0 {
+                let used = (out_w as usize)
+                    .checked_mul(out_h as usize)?
+                    .checked_mul(4)?;
+                if used <= self.frame_scratch.len() {
+                    self.last_frame_gen = out_gen;
+                    return Some(DecodedImage {
+                        width: out_w,
+                        height: out_h,
+                        bgra: self.frame_scratch[..used].to_vec(),
+                        translator_name: self.info.codec_summary.clone(),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Copies embedded album artwork decoded from an audio container's attached-picture track.
+    pub fn copy_embedded_artwork(&self) -> Option<DecodedImage> {
+        #[cfg(target_os = "haiku")]
+        {
+            let cap = (MAX_COVER_ART_DIM as usize) * (MAX_COVER_ART_DIM as usize) * 4;
+            let mut buf = vec![0u8; cap];
+            let mut out_w: u32 = 0;
+            let mut out_h: u32 = 0;
+            // SAFETY: `buf` has `cap` writable bytes.
+            let rc = unsafe {
+                sys::renku_ql_media_copy_artwork(
+                    self.handle,
+                    buf.as_mut_ptr(),
+                    cap as u32,
+                    &mut out_w,
+                    &mut out_h,
+                )
+            };
+            if rc == 1 && out_w > 0 && out_h > 0 {
+                let used = (out_w as usize)
+                    .checked_mul(out_h as usize)?
+                    .checked_mul(4)?;
+                if used <= buf.len() {
+                    buf.truncate(used);
+                    return Some(DecodedImage {
+                        width: out_w,
+                        height: out_h,
+                        bgra: buf,
+                        translator_name: "Embedded Artwork".to_string(),
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Drop for MediaSession {
+    fn drop(&mut self) {
+        #[cfg(target_os = "haiku")]
+        unsafe {
+            if !self.handle.is_null() {
+                sys::renku_ql_media_close(self.handle);
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_media_timestamps_and_short_durations() {
+        assert_eq!(format_media_timestamp(0), "00:00");
+        assert_eq!(format_media_timestamp(-5_000_000), "00:00");
+        assert_eq!(format_media_timestamp(2_000_000), "00:02");
+        assert_eq!(format_media_timestamp(65_000_000), "01:05");
+        assert_eq!(format_media_timestamp(3_723_000_000), "1:02:03");
+
+        assert_eq!(format_short_duration(0), "0:00");
+        assert_eq!(format_short_duration(2_000_000), "0:02");
+        assert_eq!(format_short_duration(125_000_000), "2:05");
+        assert_eq!(format_short_duration(3_723_000_000), "1:02:03");
+    }
+
+    #[test]
+    fn playback_controls_handle_skip_scrub_mute_and_speed_cycling() {
+        let mut ctrl = MediaControlsState::new(90_000_000); // 1:30
+        assert_eq!(ctrl.speed_rate(), 1.0);
+        assert_eq!(ctrl.speed_label(), "1×");
+        assert!(!ctrl.muted);
+        assert!((ctrl.effective_volume() - 1.0).abs() < 1e-5);
+
+        // Skip forward / backward clamps cleanly
+        assert_eq!(ctrl.skip_target_us(4_000_000, -15_000_000), 0);
+        assert_eq!(ctrl.skip_target_us(80_000_000, 15_000_000), 90_000_000);
+        assert_eq!(ctrl.skip_target_us(20_000_000, 15_000_000), 35_000_000);
+
+        // Scrub fraction handles bounds & degenerate widths safely
+        assert!((scrub_fraction(150.0, 100.0, 200.0) - 0.25).abs() < 1e-5);
+        assert_eq!(scrub_fraction(50.0, 100.0, 200.0), 0.0);
+        assert_eq!(scrub_fraction(400.0, 100.0, 200.0), 1.0);
+        assert_eq!(scrub_fraction(120.0, 100.0, 0.0), 0.0);
+        assert_eq!(scrub_fraction(f32::NAN, 100.0, 200.0), 0.0);
+
+        // Volume + mute toggle remembers previous volume
+        ctrl.set_volume(0.65);
+        assert!((ctrl.effective_volume() - 0.65).abs() < 1e-5);
+        ctrl.toggle_mute();
+        assert!(ctrl.muted);
+        assert_eq!(ctrl.effective_volume(), 0.0);
+        ctrl.toggle_mute();
+        assert!(!ctrl.muted);
+        assert!((ctrl.effective_volume() - 0.65).abs() < 1e-5);
+
+        // Speed cycles through standard steps and wraps back to 1x
+        assert_eq!(ctrl.cycle_speed(), 1.25);
+        assert_eq!(ctrl.speed_label(), "1.25×");
+        assert_eq!(ctrl.cycle_speed(), 1.5);
+        assert_eq!(ctrl.cycle_speed(), 2.0);
+        assert_eq!(ctrl.cycle_speed(), 0.5);
+        assert_eq!(ctrl.cycle_speed(), 1.0);
+    }
+
+    #[test]
+    fn extracts_embedded_id3v2_apic_cover_art_to_bgra() {
+        // Synthesize a minimal valid 4x4 PNG and embed it in an ID3v2.3 APIC frame
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([0x20, 0x80, 0xE0, 0xFF]));
+            let mut cursor = std::io::Cursor::new(&mut png_bytes);
+            img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+        }
+        let mut frame_body = Vec::new();
+        frame_body.push(0x00); // text encoding ISO-8859-1
+        frame_body.extend_from_slice(b"image/png\0");
+        frame_body.push(0x03); // front cover
+        frame_body.push(0x00); // empty description NUL
+        frame_body.extend_from_slice(&png_bytes);
+
+        let frame_size = (frame_body.len() as u32).to_be_bytes();
+        let tag_body_len = 10 + frame_body.len();
+        let syncsafe = [
+            ((tag_body_len >> 21) & 0x7F) as u8,
+            ((tag_body_len >> 14) & 0x7F) as u8,
+            ((tag_body_len >> 7) & 0x7F) as u8,
+            (tag_body_len & 0x7F) as u8,
+        ];
+        let mut mp3 = Vec::new();
+        mp3.extend_from_slice(b"ID3");
+        mp3.extend_from_slice(&[3, 0, 0]); // ID3v2.3.0 flags=0
+        mp3.extend_from_slice(&syncsafe);
+        mp3.extend_from_slice(b"APIC");
+        mp3.extend_from_slice(&frame_size);
+        mp3.extend_from_slice(&[0, 0]); // frame flags
+        mp3.extend_from_slice(&frame_body);
+
+        let cover = extract_embedded_cover_art_from_bytes(&mp3)
+            .expect("valid ID3v2 APIC PNG must decode");
+        assert_eq!(cover.width, 4);
+        assert_eq!(cover.height, 4);
+        // RGBA (0x20, 0x80, 0xE0, 0xFF) -> BGRA (0xE0, 0x80, 0x20, 0xFF)
+        assert_eq!(&cover.bgra[0..4], &[0xE0, 0x80, 0x20, 0xFF]);
+
+        // Truncated/garbage bytes must return None without panicking
+        assert!(extract_embedded_cover_art_from_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x05APIC").is_none());
+        assert!(extract_embedded_cover_art_from_bytes(b"not an audio tag").is_none());
+    }
+}

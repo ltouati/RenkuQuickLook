@@ -31,11 +31,14 @@ jobs:
       - name: Run unit tests (providers, markdown, syntax, format, i18n, bridge)
         run: cargo test --target x86_64-unknown-linux-gnu
 
-      - name: Run C++ BBitmap color-space conversion unit tests
+      - name: Run C++ BBitmap color-space & media ring-buffer unit tests
         run: |
           g++ -std=c++17 -Wall -Wextra -Werror -I cpp cpp/color_convert_test.cpp -o /tmp/color_convert_test
           /tmp/color_convert_test
           rm -f /tmp/color_convert_test
+          g++ -std=c++17 -Wall -Wextra -Werror -I cpp cpp/media_ring_test.cpp -o /tmp/media_ring_test
+          /tmp/media_ring_test
+          rm -f /tmp/media_ring_test
 
       - name: Run Clippy (-D warnings)
         run: cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings

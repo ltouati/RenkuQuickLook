@@ -11,6 +11,7 @@
 use crate::bridge::{self, DecodedImage, MAX_PREVIEW_IMAGE_DIM, rgba_to_bgra_in_place};
 use crate::format::{format_iec_bytes, format_modified_utc};
 use crate::markdown::{MarkdownBlock, parse_markdown};
+use crate::media::{MediaKind, extract_embedded_cover_art, format_short_duration};
 use crate::pdf::{MAX_PDF_RENDER_DIM, PdfRenderOutcome, PdfRenderer};
 use crate::syntax::{HighlightSpan, highlight_document, is_known_code_file};
 use std::fs::File;
@@ -55,7 +56,13 @@ pub enum PreviewBody {
         total_lines: usize,
     },
     Media {
+        kind: MediaKind,
         format_label: String,
+        duration_us: i64,
+        codec_summary: String,
+        title: Option<String>,
+        artist: Option<String>,
+        cover_art: Option<DecodedImage>,
         details: Vec<(String, String)>,
     },
     Folder {
@@ -102,8 +109,20 @@ impl PreviewDocument {
                 let plus = if *capped { "+" } else { "" };
                 format!("{item_count}{plus} {tr_items} · {}", self.size_label)
             }
-            PreviewBody::Media { format_label, .. } => {
-                format!("{format_label} · {}", self.size_label)
+            PreviewBody::Media {
+                format_label,
+                duration_us,
+                ..
+            } => {
+                if *duration_us > 0 {
+                    format!(
+                        "{format_label} · {} · {}",
+                        format_short_duration(*duration_us),
+                        self.size_label
+                    )
+                } else {
+                    format!("{format_label} · {}", self.size_label)
+                }
             }
             PreviewBody::Metadata { .. } => {
                 format!("{} · {}", self.format_label, self.size_label)
@@ -566,33 +585,44 @@ impl QuickLookProvider for PdfProvider {
     }
 }
 
-/// 3. Media provider (Audio / Video metadata inspection + MediaPlayer launch).
+/// 3. Media provider (Audio / Video live playback via Haiku Media Kit + metadata & artwork).
 pub struct MediaProvider;
 
 impl MediaProvider {
-    fn is_media(meta: &FileSummary) -> bool {
+    fn is_video(meta: &FileSummary) -> bool {
         meta.mime_type.starts_with("video/")
-            || meta.mime_type.starts_with("audio/")
             || matches!(
                 meta.ext.as_str(),
-                "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi" | "mp3" | "flac" | "wav" | "ogg"
-                    | "opus" | "m4a"
+                "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi"
             )
     }
 
-    /// Bounded 16 KiB header inspection for MP4 `ftyp` brand or WAV RIFF PCM parameters.
-    fn inspect_media_header(path: &Path, meta: &FileSummary) -> Vec<(String, String)> {
+    fn is_audio(meta: &FileSummary) -> bool {
+        meta.mime_type.starts_with("audio/")
+            || matches!(
+                meta.ext.as_str(),
+                "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" | "aiff"
+            )
+    }
+
+    fn is_media(meta: &FileSummary) -> bool {
+        Self::is_video(meta) || Self::is_audio(meta)
+    }
+
+    /// Bounded header inspection for MP4 `ftyp` brand or WAV RIFF PCM parameters & duration.
+    fn inspect_media_header(path: &Path, meta: &FileSummary) -> (Vec<(String, String)>, i64) {
         let mut details = vec![
             ("Format".to_string(), meta.ext.to_ascii_uppercase()),
             ("MIME".to_string(), meta.mime_type.clone()),
             ("Size".to_string(), meta.size_label.clone()),
         ];
+        let mut duration_us: i64 = 0;
         let Ok(mut f) = File::open(path) else {
-            return details;
+            return (details, duration_us);
         };
         let mut hdr = [0u8; 64];
         let Ok(n) = f.read(&mut hdr) else {
-            return details;
+            return (details, duration_us);
         };
         // MP4 / ISO BMFF `ftyp` box
         if n >= 12 && &hdr[4..8] == b"ftyp" {
@@ -602,16 +632,21 @@ impl MediaProvider {
             }
         }
         // WAV RIFF PCM header
-        if n >= 36 && &hdr[0..4] == b"RIFF" && &hdr[8..12] == b"WAVE" && &hdr[12..16] == b"fmt " {
+        if n >= 44 && &hdr[0..4] == b"RIFF" && &hdr[8..12] == b"WAVE" && &hdr[12..16] == b"fmt " {
             let channels = u16::from_le_bytes([hdr[22], hdr[23]]);
             let sample_rate = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+            let byte_rate = u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
             let bits = u16::from_le_bytes([hdr[34], hdr[35]]);
             details.push((
                 "Audio Stream".to_string(),
                 format!("{channels} ch · {sample_rate} Hz · {bits}-bit PCM"),
             ));
+            if byte_rate > 0 && meta.size_bytes > 44 {
+                let data_bytes = meta.size_bytes - 44;
+                duration_us = ((data_bytes as f64 / byte_rate as f64) * 1_000_000.0) as i64;
+            }
         }
-        details
+        (details, duration_us)
     }
 }
 
@@ -626,23 +661,42 @@ impl QuickLookProvider for MediaProvider {
         if meta.is_dir || !Self::is_media(meta) || cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let details = Self::inspect_media_header(path, meta);
+        let kind = if Self::is_video(meta) {
+            MediaKind::Video
+        } else {
+            MediaKind::Audio
+        };
+        let (details, duration_us) = Self::inspect_media_header(path, meta);
         let fmt = if meta.ext.is_empty() {
             meta.mime_type.clone()
         } else {
             meta.ext.to_ascii_uppercase()
         };
+        let cover_art = if kind == MediaKind::Audio {
+            extract_embedded_cover_art(path)
+        } else {
+            None
+        };
         Some(PreviewDocument {
             path: path.to_path_buf(),
             file_name: meta.file_name.clone(),
-            kind_key: "Audio / Video",
+            kind_key: match kind {
+                MediaKind::Video => "Video",
+                MediaKind::Audio => "Audio",
+            },
             format_label: fmt.clone(),
             size_bytes: meta.size_bytes,
             size_label: meta.size_label.clone(),
             modified_label: meta.modified_label.clone(),
             mime_type: meta.mime_type.clone(),
             body: PreviewBody::Media {
-                format_label: fmt,
+                kind,
+                format_label: fmt.clone(),
+                duration_us,
+                codec_summary: fmt,
+                title: None,
+                artist: None,
+                cover_art,
                 details,
             },
         })

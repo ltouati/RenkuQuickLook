@@ -6,6 +6,7 @@
 //! RenkuOS Quick Look (`Space` Preview in Tracker) built on GPUI (`gpui.rs`)
 //! and `renku-kit` (authentic Haiku Interface Kit widgets).
 
+mod media_ui;
 mod ui;
 
 use crate::ui::QuickLookView;
@@ -93,9 +94,20 @@ fn run_inspect(paths: &[PathBuf]) {
                             source_lines.len()
                         ),
                     ),
-                    PreviewBody::Media { format_label, details } => (
+                    PreviewBody::Media {
+                        kind,
+                        format_label,
+                        duration_us,
+                        cover_art,
+                        details,
+                        ..
+                    } => (
                         "MEDIA",
-                        format!("fmt={format_label}, details={}", details.len()),
+                        format!(
+                            "kind={kind:?}, fmt={format_label}, dur_us={duration_us}, art={}, details={}",
+                            cover_art.is_some(),
+                            details.len()
+                        ),
                     ),
                     PreviewBody::Folder { item_count, capped, total_bytes, .. } => (
                         "FOLDER",
@@ -188,6 +200,7 @@ fn main() {
     };
     let theme = HaikuTheme::from_system();
 
+    let auto_play_media = headless_frames.is_none();
     Application::with_platform(platform).run(move |cx| {
         let bounds = Bounds::centered(None, size(px(840.0), px(580.0)), cx);
         cx.open_window(
@@ -200,9 +213,20 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                cx.new(|cx| QuickLookView::new(path, initial_page, catalog, theme, window, cx))
+                cx.new(|cx| {
+                    QuickLookView::new(
+                        path,
+                        initial_page,
+                        auto_play_media,
+                        catalog,
+                        theme,
+                        window,
+                        cx,
+                    )
+                })
             },
         )
         .detach();
     });
+    renku_quicklook::media::shutdown_all_media();
 }

@@ -27,3 +27,10 @@ Source	QuickLook	Toolbar toggle to view raw Markdown source	Código
 Preview	QuickLook	Toolbar toggle to view rendered Markdown	Vista previa
 Pages	QuickLook	Status bar hint for PDF page navigation	Páginas
 Password-protected PDF	QuickLook	Fallback label for encrypted PDF documents	PDF protegido con contraseña
+Duration	QuickLook	Media preview duration label	Duración
+Audio	QuickLook	Media preview audio file kind	Audio
+Video	QuickLook	Media preview video file kind	Vídeo
+Seek	QuickLook	Status bar hint for media seek shortcuts	Buscar
+Playback unavailable	QuickLook	Fallback message when Media Kit decoder cannot open stream	Reproducción no disponible
+Stereo	QuickLook	Audio channel layout label	Estéreo
+Mono	QuickLook	Audio channel layout label	Mono

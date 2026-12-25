@@ -27,3 +27,10 @@ Source	QuickLook	Toolbar toggle to view raw Markdown source	ソース
 Preview	QuickLook	Toolbar toggle to view rendered Markdown	プレビュー
 Pages	QuickLook	Status bar hint for PDF page navigation	ページ
 Password-protected PDF	QuickLook	Fallback label for encrypted PDF documents	パスワードで保護された PDF
+Duration	QuickLook	Media preview duration label	長さ
+Audio	QuickLook	Media preview audio file kind	オーディオ
+Video	QuickLook	Media preview video file kind	ビデオ
+Seek	QuickLook	Status bar hint for media seek shortcuts	シーク
+Playback unavailable	QuickLook	Fallback message when Media Kit decoder cannot open stream	再生できません
+Stereo	QuickLook	Audio channel layout label	ステレオ
+Mono	QuickLook	Audio channel layout label	モノラル

@@ -36,6 +36,12 @@
 #include <new>
 #include <string>
 
+extern "C" {
+
+void renku_ql_media_shutdown_all_players(void);
+
+} // extern "C"
+
 namespace {
 
 static constexpr uint32_t kMaxPreviewDim = 2048;
@@ -118,6 +124,11 @@ public:
 	{
 		if (message == nullptr)
 			return B_DISPATCH_MESSAGE;
+
+		if (message->what == B_QUIT_REQUESTED) {
+			renku_ql_media_shutdown_all_players();
+			return B_DISPATCH_MESSAGE;
+		}
 
 		int32_t kind = 0;
 		if (message->what == kMsgQuickLookToggle) {

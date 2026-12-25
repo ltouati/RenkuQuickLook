@@ -5,6 +5,10 @@
 //! (Haiku `BButton`, `BScrollBar`, `BBox`, `BSeparatorView`, `HaikuControlLook`,
 //! live `B_COLORS_UPDATED` Light/Dark support, and live Tracker IPC polling).
 
+use crate::media_ui::{
+    render_audio_stage, render_transport_capsule, render_video_stage, render_volume_capsule,
+    timeline_track_bounds, volume_track_bounds,
+};
 use gpui::{
     Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, RenderImage, ScrollDelta,
@@ -22,6 +26,9 @@ use renku_quicklook::bridge::{
 use renku_quicklook::format::{SiblingList, step_zoom};
 use renku_quicklook::i18n::Catalog;
 use renku_quicklook::markdown::{InlineRun, InlineStyle, MarkdownBlock};
+use renku_quicklook::media::{
+    MediaControlsState, MediaKind, MediaSession, SKIP_INTERVAL_US, scrub_fraction,
+};
 use renku_quicklook::providers::{PreviewBody, PreviewDocument, PreviewOptions, QuickLookEngine};
 use renku_quicklook::syntax::HighlightSpan;
 use smallvec::smallvec;
@@ -49,12 +56,20 @@ pub struct QuickLookView {
     echo_filter: TrackerSelectionEchoFilter,
     applied_title: String,
     show_markdown_source: bool,
+    auto_play_media: bool,
+    media_session: Option<MediaSession>,
+    media_controls: MediaControlsState,
+    media_video_frame: Option<(Arc<RenderImage>, u32, u32)>,
+    media_cover_art: Option<Arc<RenderImage>>,
+    media_scrub_bounds: (f32, f32),
+    media_volume_bounds: (f32, f32),
 }
 
 impl QuickLookView {
     pub fn new(
         initial_path: PathBuf,
         initial_page: usize,
+        auto_play_media: bool,
         catalog: Catalog,
         theme: HaikuTheme,
         window: &mut Window,
@@ -98,6 +113,13 @@ impl QuickLookView {
             echo_filter: TrackerSelectionEchoFilter::default(),
             applied_title: String::new(),
             show_markdown_source: false,
+            auto_play_media,
+            media_session: None,
+            media_controls: MediaControlsState::new(0),
+            media_video_frame: None,
+            media_cover_art: None,
+            media_scrub_bounds: (200.0, 400.0),
+            media_volume_bounds: (640.0, 108.0),
         };
         let target = view.siblings.current_path().to_path_buf();
         view.load_path(&target, initial_page);
@@ -105,14 +127,21 @@ impl QuickLookView {
     }
 
     fn load_path(&mut self, path: &Path, page: usize) {
-        // Cancel any in-flight load before swapping.
+        // Cancel any in-flight load and stop any active audio/video session before swapping.
         self.cancel_flag.store(true, Ordering::SeqCst);
         self.cancel_flag = Arc::new(AtomicBool::new(false));
+        self.media_session = None;
+        if let Some((old_frame, _, _)) = self.media_video_frame.take() {
+            self.stale_images.push(old_frame);
+        }
+        if let Some(old_art) = self.media_cover_art.take() {
+            self.stale_images.push(old_art);
+        }
         self.pdf_page = page;
         self.scrollbar.offset = 0;
         self.show_markdown_source = false;
 
-        let doc = self.engine.load_preview_with_options(
+        let mut doc = self.engine.load_preview_with_options(
             path,
             PreviewOptions {
                 page,
@@ -128,7 +157,151 @@ impl QuickLookView {
             PreviewBody::Pdf { rendered: Some(img), .. } => decoded_to_render_image(img),
             _ => None,
         });
+
+        // Open native Haiku Media Kit session for Audio/Video previews (auto-playing live).
+        if let Some(PreviewDocument {
+            body:
+                PreviewBody::Media {
+                    kind,
+                    duration_us,
+                    codec_summary,
+                    title,
+                    artist,
+                    cover_art,
+                    ..
+                },
+            kind_key,
+            ..
+        }) = doc.as_mut()
+        {
+            let prev_vol = self.media_controls.volume;
+            let prev_muted = self.media_controls.muted;
+            let mut controls = MediaControlsState::new(*duration_us);
+            controls.volume = prev_vol;
+            controls.muted = prev_muted;
+
+            if let Some(mut session) = MediaSession::open(path) {
+                let fallback_is_video = *kind == MediaKind::Video;
+                *kind = session.info.kind(fallback_is_video);
+                *kind_key = match *kind {
+                    MediaKind::Video => "Video",
+                    MediaKind::Audio => "Audio",
+                };
+                if session.info.duration_us > 0 {
+                    *duration_us = session.info.duration_us;
+                    controls.duration_us = session.info.duration_us;
+                }
+                if !session.info.codec_summary.is_empty() {
+                    *codec_summary = session.info.codec_summary.clone();
+                }
+                if session.info.title.is_some() {
+                    *title = session.info.title.clone();
+                }
+                if session.info.artist.is_some() {
+                    *artist = session.info.artist.clone();
+                }
+                if cover_art.is_none()
+                    && *kind == MediaKind::Audio
+                    && let Some(native_art) = session.copy_embedded_artwork()
+                {
+                    *cover_art = Some(native_art);
+                }
+                if let Some(frame0) = session.take_new_video_frame()
+                    && let Some(handle) = decoded_to_render_image(&frame0)
+                {
+                    self.media_video_frame = Some((handle, frame0.width, frame0.height));
+                }
+                session.set_volume(controls.effective_volume());
+                session.set_rate(controls.speed_rate());
+                if self.auto_play_media {
+                    session.set_playing(true);
+                    controls.playing = true;
+                }
+                self.media_session = Some(session);
+            }
+
+            if let Some(art) = cover_art.as_ref() {
+                self.media_cover_art = decoded_to_render_image(art);
+            }
+            self.media_controls = controls;
+        }
         self.document = doc;
+    }
+
+    fn poll_media_playback(&mut self) {
+        let Some(session) = self.media_session.as_mut() else {
+            return;
+        };
+        let snap = session.poll_state();
+        if snap.duration_us > 0 {
+            self.media_controls.duration_us = snap.duration_us;
+        }
+        if !self.media_controls.scrubbing_timeline {
+            self.media_controls.position_us = snap.position_us;
+        }
+        self.media_controls.playing = snap.playing;
+        self.media_controls.finished = snap.finished;
+
+        if let Some(frame) = session.take_new_video_frame()
+            && let Some(handle) = decoded_to_render_image(&frame)
+            && let Some((old, _, _)) =
+                self.media_video_frame.replace((handle, frame.width, frame.height))
+        {
+            self.stale_images.push(old);
+        }
+    }
+
+    fn toggle_media_play(&mut self) {
+        if let Some(ref session) = self.media_session {
+            let next = !self.media_controls.playing;
+            session.set_playing(next);
+            self.media_controls.playing = next;
+            if next {
+                self.media_controls.finished = false;
+            }
+        }
+    }
+
+    fn skip_media_by(&mut self, delta_us: i64) {
+        let target = self
+            .media_controls
+            .skip_target_us(self.media_controls.position_us, delta_us);
+        self.seek_media_to(target);
+    }
+
+    fn seek_media_to(&mut self, target_us: i64) {
+        let clamped = target_us.clamp(0, self.media_controls.duration_us.max(0));
+        self.media_controls.position_us = clamped;
+        self.media_controls.finished = false;
+        if let Some(ref session) = self.media_session {
+            session.seek_us(clamped);
+        }
+    }
+
+    fn apply_media_volume(&mut self, volume: f32) {
+        self.media_controls.set_volume(volume);
+        let eff = self.media_controls.effective_volume();
+        if let Some(ref session) = self.media_session {
+            session.set_volume(eff);
+        }
+    }
+
+    fn toggle_media_mute(&mut self) {
+        let eff = self.media_controls.toggle_mute();
+        if let Some(ref session) = self.media_session {
+            session.set_volume(eff);
+        }
+    }
+
+    fn cycle_media_speed(&mut self) {
+        let rate = self.media_controls.cycle_speed();
+        if let Some(ref session) = self.media_session {
+            session.set_rate(rate);
+        }
+    }
+
+    fn is_media_document(&self) -> bool {
+        self.document.as_ref().is_some_and(PreviewDocument::is_media)
     }
 
     fn current_window_title(&self) -> String {
@@ -201,7 +374,16 @@ impl QuickLookView {
         )
     }
 
-    fn open_current(&self, cx: &mut Context<Self>) {
+    fn quit_cleanly(&mut self, cx: &mut Context<Self>) {
+        self.media_session = None;
+        renku_quicklook::media::shutdown_all_media();
+        cx.quit();
+    }
+
+    fn open_current(&mut self, cx: &mut Context<Self>) {
+        // Stop inline media playback immediately before handing off to external player.
+        self.media_session = None;
+        renku_quicklook::media::shutdown_all_media();
         let path = self.siblings.current_path();
         let _ = Command::new("/bin/open").arg(path).spawn();
         cx.quit();
@@ -211,12 +393,12 @@ impl QuickLookView {
         while let Some(ev) = self.ipc.poll() {
             match ev {
                 TrackerIpcEvent::Toggle(None) => {
-                    cx.quit();
+                    self.quit_cleanly(cx);
                     return;
                 }
                 TrackerIpcEvent::Toggle(Some(p)) => {
                     if p == self.siblings.current_path() {
-                        cx.quit();
+                        self.quit_cleanly(cx);
                         return;
                     }
                     self.siblings = SiblingList::from_path(&p);
@@ -241,7 +423,7 @@ impl QuickLookView {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
-            "space" | "escape" => cx.quit(),
+            "space" | "escape" => self.quit_cleanly(cx),
             "up" => {
                 self.step_sibling(-1);
                 self.sync_window_title(window);
@@ -253,12 +435,32 @@ impl QuickLookView {
                 cx.notify();
             }
             "left" => {
-                self.step_pdf_page(-1);
+                if self.is_media_document() {
+                    self.skip_media_by(-SKIP_INTERVAL_US);
+                } else {
+                    self.step_pdf_page(-1);
+                }
                 cx.notify();
             }
             "right" => {
-                self.step_pdf_page(1);
+                if self.is_media_document() {
+                    self.skip_media_by(SKIP_INTERVAL_US);
+                } else {
+                    self.step_pdf_page(1);
+                }
                 cx.notify();
+            }
+            "k" | "p" => {
+                if self.is_media_document() {
+                    self.toggle_media_play();
+                    cx.notify();
+                }
+            }
+            "m" => {
+                if self.is_media_document() {
+                    self.toggle_media_mute();
+                    cx.notify();
+                }
             }
             "pageup" => {
                 if self.is_pdf_document() {
@@ -333,6 +535,27 @@ impl QuickLookView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.media_controls.scrubbing_timeline {
+            let frac = scrub_fraction(
+                f32::from(event.position.x),
+                self.media_scrub_bounds.0,
+                self.media_scrub_bounds.1,
+            );
+            let target = (frac as f64 * self.media_controls.duration_us.max(0) as f64) as i64;
+            self.seek_media_to(target);
+            cx.notify();
+            return;
+        }
+        if self.media_controls.dragging_volume {
+            let frac = scrub_fraction(
+                f32::from(event.position.x),
+                self.media_volume_bounds.0,
+                self.media_volume_bounds.1,
+            );
+            self.apply_media_volume(frac);
+            cx.notify();
+            return;
+        }
         if self.scrollbar.is_dragging() {
             let y = f32::from(event.position.y);
             if self.scrollbar.drag_to(y, self.last_track_travel) {
@@ -347,6 +570,11 @@ impl QuickLookView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.media_controls.scrubbing_timeline || self.media_controls.dragging_volume {
+            self.media_controls.scrubbing_timeline = false;
+            self.media_controls.dragging_volume = false;
+            cx.notify();
+        }
         if self.scrollbar.is_dragging() {
             self.scrollbar.end_drag();
             cx.notify();
@@ -951,56 +1179,135 @@ impl QuickLookView {
                     self.render_markdown_document(blocks, *truncated, vp_h)
                 }
             }
-            PreviewBody::Media { details, .. } => {
+            PreviewBody::Media {
+                kind,
+                format_label,
+                codec_summary,
+                title,
+                artist,
+                ..
+            } => {
                 self.scrollbar.update_bounds(0, 1);
-                let icon = self.icons.get_or_load(&doc.path, 48);
-                let mut card = div()
-                    .w(px(500.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(14.0))
-                            .child(render_icon_slot(icon, 48.0, self.theme.control_highlight, "AV"))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .items_start()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(m.heading_font))
-                                            .text_color(rgb(self.theme.panel_text))
-                                            .child(doc.file_name.clone()),
-                                    )
-                                    .child(renku_badge(
-                                        &self.theme,
-                                        self.catalog.tr("Audio / Video"),
-                                    )),
-                            ),
-                    )
-                    .child(renku_separator(&self.theme));
+                let stage_left = 10.0;
+                let stage_w = (vp_w - 20.0).max(280.0);
+                let stage_h = (vp_h - 14.0).max(160.0);
+                self.media_volume_bounds = volume_track_bounds(stage_left, stage_w);
+                self.media_scrub_bounds = timeline_track_bounds(stage_left, stage_w);
+                let scrub_w = self.media_scrub_bounds.1;
 
-                let mut rows = div().w_full().p(px(12.0)).flex().flex_col().gap(px(6.0));
-                for (k, v) in details {
-                    rows = rows.child(metadata_row(&self.theme, k, v));
+                let volume_capsule = render_volume_capsule(
+                    &self.media_controls,
+                    cx.listener(|this, ev: &MouseDownEvent, _win, cx| {
+                        cx.stop_propagation();
+                        this.media_controls.dragging_volume = true;
+                        let frac = scrub_fraction(
+                            f32::from(ev.position.x),
+                            this.media_volume_bounds.0,
+                            this.media_volume_bounds.1,
+                        );
+                        this.apply_media_volume(frac);
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _ev: &MouseDownEvent, _win, cx| {
+                        cx.stop_propagation();
+                        this.toggle_media_mute();
+                        cx.notify();
+                    }),
+                );
+
+                let transport_capsule = render_transport_capsule(
+                    &self.media_controls,
+                    scrub_w,
+                    cx.listener(|this, _ev: &MouseDownEvent, _win, cx| {
+                        cx.stop_propagation();
+                        this.skip_media_by(-SKIP_INTERVAL_US);
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _ev: &MouseDownEvent, _win, cx| {
+                        cx.stop_propagation();
+                        this.toggle_media_play();
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _ev: &MouseDownEvent, _win, cx| {
+                        cx.stop_propagation();
+                        this.skip_media_by(SKIP_INTERVAL_US);
+                        cx.notify();
+                    }),
+                    cx.listener(|this, ev: &MouseDownEvent, _win, cx| {
+                        cx.stop_propagation();
+                        this.media_controls.scrubbing_timeline = true;
+                        let frac = scrub_fraction(
+                            f32::from(ev.position.x),
+                            this.media_scrub_bounds.0,
+                            this.media_scrub_bounds.1,
+                        );
+                        let target = (frac as f64
+                            * this.media_controls.duration_us.max(0) as f64)
+                            as i64;
+                        this.seek_media_to(target);
+                        cx.notify();
+                    }),
+                    cx.listener(|this, _ev: &MouseDownEvent, _win, cx| {
+                        cx.stop_propagation();
+                        this.cycle_media_speed();
+                        cx.notify();
+                    }),
+                );
+
+                match kind {
+                    MediaKind::Audio => {
+                        let stream_meta = self.media_session.as_ref().map(|s| {
+                            let ch = match s.info.audio_channels {
+                                1 => self.catalog.tr("Mono").to_string(),
+                                2 => self.catalog.tr("Stereo").to_string(),
+                                n if n > 2 => format!("{n} ch"),
+                                _ => String::new(),
+                            };
+                            let khz = if s.info.audio_sample_rate > 0 {
+                                format!("{:.1} kHz", s.info.audio_sample_rate as f32 / 1000.0)
+                            } else {
+                                String::new()
+                            };
+                            let mut parts = vec![format_label.clone()];
+                            if !khz.is_empty() {
+                                parts.push(khz);
+                            }
+                            if !ch.is_empty() {
+                                parts.push(ch);
+                            }
+                            parts.join(" · ")
+                        }).or_else(|| Some(codec_summary.clone()));
+
+                        let unavailable = if self.media_session.is_none() {
+                            Some(self.catalog.tr("Playback unavailable"))
+                        } else {
+                            None
+                        };
+                        render_audio_stage(
+                            self.media_cover_art.clone(),
+                            title.as_deref(),
+                            artist.as_deref(),
+                            self.catalog.tr("Duration"),
+                            self.media_controls.duration_us,
+                            stream_meta.as_deref(),
+                            unavailable,
+                            volume_capsule,
+                            transport_capsule,
+                        )
+                    }
+                    MediaKind::Video => render_video_stage(
+                        self.media_video_frame.clone(),
+                        stage_w,
+                        stage_h,
+                        self.catalog.tr("Playback unavailable"),
+                        cx.listener(|this, _ev: &MouseDownEvent, _win, cx| {
+                            this.toggle_media_play();
+                            cx.notify();
+                        }),
+                        volume_capsule,
+                        transport_capsule,
+                    ),
                 }
-                card = card.child(div().w_full().child(renku_group_frame(&self.theme, rows)));
-
-                div()
-                    .size_full()
-                    .bg(rgb(mat_bg))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .p(px(20.0))
-                    .child(card)
             }
             PreviewBody::Folder {
                 sample_entries, ..
@@ -1237,6 +1544,7 @@ impl Render for QuickLookView {
             window.focus(&self.focus_handle, cx);
         }
         self.poll_tracker_ipc(cx);
+        self.poll_media_playback();
         for old in self.stale_images.drain(..) {
             let _ = window.drop_image(old);
         }
@@ -1274,11 +1582,8 @@ impl Render for QuickLookView {
             self.document.as_ref().map(|d| &d.body),
             Some(PreviewBody::Pdf { total_pages, .. }) if *total_pages > 1
         );
-        let primary_label = if self.document.as_ref().is_some_and(PreviewDocument::is_media) {
-            self.catalog.tr("Play").to_string()
-        } else {
-            self.catalog.tr("Open").to_string()
-        };
+        let is_media = self.is_media_document();
+        let primary_label = self.catalog.tr("Open").to_string();
 
         let status_left = self
             .document
@@ -1457,7 +1762,12 @@ impl Render for QuickLookView {
                             .flex_row()
                             .items_center()
                             .gap(px(10.0));
-                        if has_multi_page {
+                        if has_multi_page || is_media {
+                            let lr_label = if is_media {
+                                self.catalog.tr("Seek").to_string()
+                            } else {
+                                self.catalog.tr("Pages").to_string()
+                            };
                             hints = hints.child(
                                 div()
                                     .flex()
@@ -1469,7 +1779,7 @@ impl Render for QuickLookView {
                                         div()
                                             .text_size(px(m.sub_font))
                                             .text_color(rgb(self.theme.panel_text))
-                                            .child(self.catalog.tr("Pages").to_string()),
+                                            .child(lr_label),
                                     ),
                             );
                         }
@@ -1496,7 +1806,7 @@ impl Render for QuickLookView {
                                     .gap(px(5.0))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|_this, _ev, _win, cx| cx.quit()),
+                                        cx.listener(|this, _ev, _win, cx| this.quit_cleanly(cx)),
                                     )
                                     .child(renku_keycap(&self.theme, "Space"))
                                     .child(
