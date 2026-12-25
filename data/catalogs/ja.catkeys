@@ -25,3 +25,5 @@ Unable to preview file	QuickLook		ファイルをプレビューできません
 No file selected	QuickLook		ファイルが選択されていません
 Source	QuickLook	Toolbar toggle to view raw Markdown source	ソース
 Preview	QuickLook	Toolbar toggle to view rendered Markdown	プレビュー
+Pages	QuickLook	Status bar hint for PDF page navigation	ページ
+Password-protected PDF	QuickLook	Fallback label for encrypted PDF documents	パスワードで保護された PDF

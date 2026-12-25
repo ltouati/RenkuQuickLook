@@ -8,9 +8,10 @@
 //! - `MediaProvider` (MP4/WAV header metadata inspection + MediaPlayer action)
 //! - `FolderAndMetadataProvider` (bounded 500-entry directory summary + BFS attrs)
 
-use crate::bridge::{self, DecodedImage, MAX_PREVIEW_IMAGE_DIM};
+use crate::bridge::{self, DecodedImage, MAX_PREVIEW_IMAGE_DIM, rgba_to_bgra_in_place};
 use crate::format::{format_iec_bytes, format_modified_utc};
 use crate::markdown::{MarkdownBlock, parse_markdown};
+use crate::pdf::{MAX_PDF_RENDER_DIM, PdfRenderOutcome, PdfRenderer};
 use crate::syntax::{HighlightSpan, highlight_document, is_known_code_file};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -256,9 +257,7 @@ impl ImageProvider {
         let (w, h) = rgba.dimensions();
         // Convert RGBA -> BGRA for GPUI RenderImage on RenkuOS Blade.
         let mut bgra = rgba.into_raw();
-        for px in bgra.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-        }
+        rgba_to_bgra_in_place(&mut bgra);
         Some((
             DecodedImage {
                 width: w,
@@ -353,11 +352,17 @@ impl QuickLookProvider for ImageProvider {
     }
 }
 
-/// PDF provider: detects `%PDF-`, counts pages safely, and renders pages via
-/// `BTranslationRoster` (PDFium) when available.
-pub struct PdfProvider;
+/// PDF provider: detects `%PDF-`, renders any page natively in pure Rust via `hayro`,
+/// and falls back cleanly to `BTranslationRoster` or a metadata card for encrypted/malformed PDFs.
+#[derive(Default)]
+pub struct PdfProvider {
+    renderer: PdfRenderer,
+}
 
 impl PdfProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
     fn is_pdf(path: &Path, meta: &FileSummary) -> bool {
         if meta.ext == "pdf" || meta.mime_type == "application/pdf" {
             return true;
@@ -483,19 +488,64 @@ impl QuickLookProvider for PdfProvider {
         if meta.is_dir || !Self::is_pdf(path, meta) || cancel.load(Ordering::Relaxed) {
             return None;
         }
-        let total_pages = Self::estimate_page_count(path);
-        let clamped_page = opts.page.min(total_pages.saturating_sub(1));
-        let rendered = bridge::decode_via_translation_roster(path, MAX_PREVIEW_IMAGE_DIM);
-        let format_label = rendered
-            .as_ref()
-            .filter(|r| !r.translator_name.is_empty())
-            .map(|r| format!("PDF · {}", r.translator_name))
-            .unwrap_or_else(|| "PDF".to_string());
-        let summary_lines = vec![
-            format!("Pages: {total_pages}"),
-            format!("Size: {}", meta.size_label),
-            format!("MIME: {}", meta.mime_type),
-        ];
+
+        let mut encrypted = false;
+        let (clamped_page, total_pages, rendered, format_label, mut summary_lines) =
+            match self
+                .renderer
+                .render_page(path, meta.size_bytes, opts.page, MAX_PDF_RENDER_DIM)
+            {
+                PdfRenderOutcome::Rendered {
+                    page,
+                    total_pages,
+                    image,
+                    version_label,
+                    title,
+                    author,
+                } => {
+                    let mut lines = Vec::new();
+                    if let Some(t) = title {
+                        lines.push(format!("Title: {t}"));
+                    }
+                    if let Some(a) = author {
+                        lines.push(format!("Author: {a}"));
+                    }
+                    lines.push(format!("Pages: {total_pages}"));
+                    lines.push(format!("Size: {}", meta.size_label));
+                    (
+                        page,
+                        total_pages,
+                        Some(image),
+                        version_label,
+                        lines,
+                    )
+                }
+                outcome => {
+                    encrypted = matches!(outcome, PdfRenderOutcome::Encrypted);
+                    let total_pages = Self::estimate_page_count(path);
+                    let clamped = opts.page.min(total_pages.saturating_sub(1));
+                    let native = if encrypted {
+                        None
+                    } else {
+                        bridge::decode_via_translation_roster(path, MAX_PREVIEW_IMAGE_DIM)
+                    };
+                    let fmt = native
+                        .as_ref()
+                        .filter(|r| !r.translator_name.is_empty())
+                        .map(|r| format!("PDF · {}", r.translator_name))
+                        .unwrap_or_else(|| "PDF".to_string());
+                    let lines = vec![
+                        format!("Pages: {total_pages}"),
+                        format!("Size: {}", meta.size_label),
+                        format!("MIME: {}", meta.mime_type),
+                    ];
+                    (clamped, total_pages, native, fmt, lines)
+                }
+            };
+
+        if encrypted {
+            summary_lines.insert(0, "Password-protected PDF".to_string());
+        }
 
         Some(PreviewDocument {
             path: path.to_path_buf(),
@@ -806,7 +856,7 @@ impl QuickLookEngine {
         Self {
             providers: vec![
                 Box::new(ImageProvider),
-                Box::new(PdfProvider),
+                Box::new(PdfProvider::new()),
                 Box::new(MediaProvider),
                 Box::new(TextMarkdownProvider),
                 Box::new(FolderAndMetadataProvider),
@@ -1072,6 +1122,123 @@ mod tests {
         std::fs::write(&bad, b"\x00\x00\x00\x18ftypheicCORRUPT").unwrap();
         let bad_doc = engine.load_preview(&bad, 0, &cancel).expect("fallback metadata");
         assert!(matches!(bad_doc.body, PreviewBody::Metadata { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Builds a valid, minimal 2-page PDF 1.4 with an exact xref table:
+    /// - Page 1 (200x100 pt): solid red background.
+    /// - Page 2 (200x100 pt): solid blue background + Helvetica text.
+    fn build_two_page_test_pdf() -> Vec<u8> {
+        let stream1 = b"1 0 0 rg 0 0 200 100 re f\n";
+        let stream2 = b"0 0 1 rg 0 0 200 100 re f\n1 1 1 rg BT /F1 18 Tf 20 40 Td (RenkuOS) Tj ET\n";
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 4 0 R >>".to_vec(),
+            [
+                format!("<< /Length {} >>\nstream\n", stream1.len()).into_bytes(),
+                stream1.to_vec(),
+                b"endstream".to_vec(),
+            ]
+            .concat(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>".to_vec(),
+            [
+                format!("<< /Length {} >>\nstream\n", stream2.len()).into_bytes(),
+                stream2.to_vec(),
+                b"endstream".to_vec(),
+            ]
+            .concat(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ];
+
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_offset = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+        pdf.extend_from_slice(b"0000000000 65535 f \n");
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn valid_multipage_pdf_renders_distinct_pages_in_pure_rust_bgra() {
+        let dir = std::env::temp_dir().join("renku_ql_hayro_pdf_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pdf_path = dir.join("two_pages.pdf");
+        std::fs::write(&pdf_path, build_two_page_test_pdf()).unwrap();
+
+        let engine = QuickLookEngine::default_renku();
+        let cancel = AtomicBool::new(false);
+
+        // Page 0: red 2:1 landscape page
+        let doc0 = engine.load_preview(&pdf_path, 0, &cancel).expect("pdf page 0");
+        match doc0.body {
+            PreviewBody::Pdf {
+                page,
+                total_pages,
+                rendered,
+                ..
+            } => {
+                assert_eq!(page, 0);
+                assert_eq!(total_pages, 2);
+                let img = rendered.expect("page 0 must render via pure-Rust PDF rasterizer");
+                assert!(img.width > img.height, "200x100 page must be landscape");
+                let mid = ((img.height / 2) * img.width + (img.width / 2)) as usize * 4;
+                let (b, g, r, a) = (img.bgra[mid], img.bgra[mid + 1], img.bgra[mid + 2], img.bgra[mid + 3]);
+                assert!(
+                    r > 220 && g < 20 && b < 20 && a == 255,
+                    "page 0 center must be red in BGRA, got B={b} G={g} R={r} A={a}"
+                );
+            }
+            other => panic!("expected Pdf preview, got {other:?}"),
+        }
+
+        // Page 1 (and clamped out-of-range page 99): blue background with white Helvetica text
+        let doc1 = engine.load_preview(&pdf_path, 99, &cancel).expect("pdf page 1");
+        match doc1.body {
+            PreviewBody::Pdf {
+                page,
+                total_pages,
+                rendered,
+                ..
+            } => {
+                assert_eq!(page, 1, "out-of-range page must clamp to last page");
+                assert_eq!(total_pages, 2);
+                let img = rendered.expect("page 1 must render via pure-Rust PDF rasterizer");
+                // Sample near top-left corner (away from white text) -> solid blue in BGRA
+                let px_off = (4 * img.width + 4) as usize * 4;
+                let (b, g, r, a) = (
+                    img.bgra[px_off],
+                    img.bgra[px_off + 1],
+                    img.bgra[px_off + 2],
+                    img.bgra[px_off + 3],
+                );
+                assert!(
+                    b > 220 && g < 20 && r < 20 && a == 255,
+                    "page 1 corner must be blue in BGRA, got B={b} G={g} R={r} A={a}"
+                );
+            }
+            other => panic!("expected Pdf preview, got {other:?}"),
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

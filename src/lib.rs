@@ -8,5 +8,6 @@ pub mod bridge;
 pub mod format;
 pub mod i18n;
 pub mod markdown;
+pub mod pdf;
 pub mod providers;
 pub mod syntax;

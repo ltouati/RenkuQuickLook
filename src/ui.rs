@@ -176,6 +176,31 @@ impl QuickLookView {
         }
     }
 
+    fn jump_pdf_page(&mut self, target_page: usize) {
+        let Some(PreviewDocument {
+            body: PreviewBody::Pdf { page, total_pages, .. },
+            ..
+        }) = &self.document
+        else {
+            return;
+        };
+        if *total_pages <= 1 {
+            return;
+        }
+        let next = target_page.min(total_pages - 1);
+        if next != *page {
+            let cur = self.siblings.current_path().to_path_buf();
+            self.load_path(&cur, next);
+        }
+    }
+
+    fn is_pdf_document(&self) -> bool {
+        matches!(
+            self.document.as_ref().map(|d| &d.body),
+            Some(PreviewBody::Pdf { .. })
+        )
+    }
+
     fn open_current(&self, cx: &mut Context<Self>) {
         let path = self.siblings.current_path();
         let _ = Command::new("/bin/open").arg(path).spawn();
@@ -233,6 +258,40 @@ impl QuickLookView {
             }
             "right" => {
                 self.step_pdf_page(1);
+                cx.notify();
+            }
+            "pageup" => {
+                if self.is_pdf_document() {
+                    self.step_pdf_page(-1);
+                } else {
+                    let step = self.scrollbar.visible_items.saturating_sub(1).max(1) as isize;
+                    self.scrollbar.scroll_by(-step);
+                }
+                cx.notify();
+            }
+            "pagedown" => {
+                if self.is_pdf_document() {
+                    self.step_pdf_page(1);
+                } else {
+                    let step = self.scrollbar.visible_items.saturating_sub(1).max(1) as isize;
+                    self.scrollbar.scroll_by(step);
+                }
+                cx.notify();
+            }
+            "home" => {
+                if self.is_pdf_document() {
+                    self.jump_pdf_page(0);
+                } else {
+                    self.scrollbar.offset = 0;
+                }
+                cx.notify();
+            }
+            "end" => {
+                if self.is_pdf_document() {
+                    self.jump_pdf_page(usize::MAX);
+                } else {
+                    self.scrollbar.scroll_by(isize::MAX / 2);
+                }
                 cx.notify();
             }
             "enter" => self.open_current(cx),
@@ -701,6 +760,65 @@ impl QuickLookView {
         col
     }
 
+    fn render_zoomable_sheet(
+        &mut self,
+        img_dims: (u32, u32),
+        handle: Arc<RenderImage>,
+        sheet_bg: u32,
+        vp_dims: (f32, f32),
+    ) -> gpui::Div {
+        const SCROLL_STEP_PX: f32 = 24.0;
+        let (img_w, img_h) = img_dims;
+        let (vp_w, vp_h) = vp_dims;
+        let mat_bg = if self.theme.is_dark() {
+            tint_color(self.theme.panel_bg, 1.18)
+        } else {
+            0xeaeaea
+        };
+        let border_col = tint_color(self.theme.panel_bg, B_DARKEN_2_TINT);
+        let avail_w = (vp_w - 48.0).max(160.0);
+        let avail_h = (vp_h - 32.0).max(160.0);
+        let fit = (avail_w / (img_w.max(1) as f32))
+            .min(avail_h / (img_h.max(1) as f32))
+            .min(1.0);
+        let scale = fit * (self.zoom_percent as f32 / 100.0);
+        let draw_w = ((img_w as f32) * scale).max(32.0);
+        let draw_h = ((img_h as f32) * scale).max(32.0);
+        let sheet = div()
+            .flex_shrink_0()
+            .bg(rgb(sheet_bg))
+            .border_1()
+            .border_color(rgb(border_col))
+            .child(img(handle).w(px(draw_w)).h(px(draw_h)));
+
+        let content_h = draw_h + 24.0;
+        if content_h > vp_h {
+            let total_steps = (content_h / SCROLL_STEP_PX).ceil() as usize;
+            let visible_steps = (vp_h / SCROLL_STEP_PX).floor().max(1.0) as usize;
+            self.scrollbar.update_bounds(total_steps, visible_steps);
+            let scroll_y = (self.scrollbar.offset as f32) * SCROLL_STEP_PX;
+            div()
+                .size_full()
+                .bg(rgb(mat_bg))
+                .flex()
+                .flex_row()
+                .justify_center()
+                .items_start()
+                .overflow_hidden()
+                .child(sheet.mt(px(12.0 - scroll_y)))
+        } else {
+            self.scrollbar.update_bounds(0, 1);
+            div()
+                .size_full()
+                .bg(rgb(mat_bg))
+                .flex()
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .child(sheet)
+        }
+    }
+
     fn render_viewport(&mut self, vp_w: f32, vp_h: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let m = self.theme.metrics();
         let mat_bg = if self.theme.is_dark() {
@@ -726,32 +844,15 @@ impl QuickLookView {
 
         let content_el: gpui::Div = match &doc.body {
             PreviewBody::Image { image, .. } => {
-                self.scrollbar.update_bounds(0, 1);
-                let avail_w = (vp_w - 40.0).max(120.0);
-                let avail_h = (vp_h - 40.0).max(120.0);
-                let fit = (avail_w / (image.width.max(1) as f32))
-                    .min(avail_h / (image.height.max(1) as f32))
-                    .min(1.0);
-                let scale = fit * (self.zoom_percent as f32 / 100.0);
-                let draw_w = ((image.width as f32) * scale).max(16.0);
-                let draw_h = ((image.height as f32) * scale).max(16.0);
-
                 if let Some(handle) = self.rendered_image.clone() {
-                    div()
-                        .size_full()
-                        .bg(rgb(mat_bg))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .bg(rgb(self.theme.doc_bg))
-                                .border_1()
-                                .border_color(rgb(border_col))
-                                .child(img(handle).w(px(draw_w)).h(px(draw_h))),
-                        )
+                    self.render_zoomable_sheet(
+                        (image.width, image.height),
+                        handle,
+                        self.theme.doc_bg,
+                        (vp_w, vp_h),
+                    )
                 } else {
+                    self.scrollbar.update_bounds(0, 1);
                     div()
                         .size_full()
                         .bg(rgb(mat_bg))
@@ -767,31 +868,15 @@ impl QuickLookView {
                 rendered,
                 summary_lines,
             } => {
-                self.scrollbar.update_bounds(0, 1);
                 if let (Some(img_data), Some(handle)) = (rendered, self.rendered_image.clone()) {
-                    let avail_w = (vp_w - 48.0).max(160.0);
-                    let avail_h = (vp_h - 32.0).max(160.0);
-                    let fit = (avail_w / (img_data.width.max(1) as f32))
-                        .min(avail_h / (img_data.height.max(1) as f32))
-                        .min(1.0);
-                    let scale = fit * (self.zoom_percent as f32 / 100.0);
-                    let draw_w = ((img_data.width as f32) * scale).max(32.0);
-                    let draw_h = ((img_data.height as f32) * scale).max(32.0);
-                    div()
-                        .size_full()
-                        .bg(rgb(mat_bg))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .bg(rgb(0xffffff))
-                                .border_1()
-                                .border_color(rgb(border_col))
-                                .child(img(handle).w(px(draw_w)).h(px(draw_h))),
-                        )
+                    self.render_zoomable_sheet(
+                        (img_data.width, img_data.height),
+                        handle,
+                        0xffffff,
+                        (vp_w, vp_h),
+                    )
                 } else {
+                    self.scrollbar.update_bounds(0, 1);
                     let icon = self.icons.get_or_load(&doc.path, 48);
                     let mut sheet = div()
                         .w(px(460.0))
@@ -839,7 +924,7 @@ impl QuickLookView {
                             div()
                                 .text_size(px(m.plain_font))
                                 .text_color(rgb(self.theme.doc_text))
-                                .child(line.clone()),
+                                .child(self.catalog.tr(line).to_string()),
                         );
                     }
                     div()
@@ -1366,12 +1451,29 @@ impl Render for QuickLookView {
                             .text_color(rgb(tint_color(self.theme.panel_text, 0.72)))
                             .child(status_left),
                     )
-                    .child(
-                        div()
+                    .child({
+                        let mut hints = div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(10.0));
+                        if has_multi_page {
+                            hints = hints.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(renku_keycap(&self.theme, "Left/Right"))
+                                    .child(
+                                        div()
+                                            .text_size(px(m.sub_font))
+                                            .text_color(rgb(self.theme.panel_text))
+                                            .child(self.catalog.tr("Pages").to_string()),
+                                    ),
+                            );
+                        }
+                        hints
                             .child(
                                 div()
                                     .flex()
@@ -1403,8 +1505,8 @@ impl Render for QuickLookView {
                                             .text_color(rgb(self.theme.panel_text))
                                             .child(self.catalog.tr("Close").to_string()),
                                     ),
-                            ),
-                    ),
+                            )
+                    }),
             )
     }
 }

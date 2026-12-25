@@ -9,6 +9,13 @@ use std::path::{Path, PathBuf};
 /// Maximum decoded image preview edge length (`1024×1024` = 4 MiB BGRA).
 pub const MAX_PREVIEW_IMAGE_DIM: u32 = 1024;
 
+/// Converts packed 4-byte RGBA pixels to BGRA in place for GPUI Blade `RenderImage`.
+pub fn rgba_to_bgra_in_place(pixels: &mut [u8]) {
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedImage {
     pub width: u32,

@@ -59,12 +59,17 @@ fn run_inspect(paths: &[PathBuf]) {
                     }
                     PreviewBody::Pdf { page, total_pages, rendered, .. } => (
                         "PDF",
-                        format!(
-                            "page {}/{}, rendered={}",
-                            page + 1,
-                            total_pages,
-                            rendered.is_some()
-                        ),
+                        match rendered {
+                            Some(img) => format!(
+                                "page {}/{total_pages}, rendered={}x{} (bgra={}B, engine={})",
+                                page + 1,
+                                img.width,
+                                img.height,
+                                img.bgra.len(),
+                                img.translator_name
+                            ),
+                            None => format!("page {}/{total_pages}, rendered=false", page + 1),
+                        },
                     ),
                     PreviewBody::Text { language_name, lines, truncated, total_lines } => {
                         let colors: HashSet<u32> = lines
@@ -184,7 +189,7 @@ fn main() {
     let theme = HaikuTheme::from_system();
 
     Application::with_platform(platform).run(move |cx| {
-        let bounds = Bounds::centered(None, size(px(780.0), px(480.0)), cx);
+        let bounds = Bounds::centered(None, size(px(840.0), px(580.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

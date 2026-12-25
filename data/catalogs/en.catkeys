@@ -25,3 +25,5 @@ Unable to preview file	QuickLook		Unable to preview file
 No file selected	QuickLook		No file selected
 Source	QuickLook	Toolbar toggle to view raw Markdown source	Source
 Preview	QuickLook	Toolbar toggle to view rendered Markdown	Preview
+Pages	QuickLook	Status bar hint for PDF page navigation	Pages
+Password-protected PDF	QuickLook	Fallback label for encrypted PDF documents	Password-protected PDF
