@@ -125,6 +125,28 @@ fn normalize_display_text(piece: &str) -> String {
     }
 }
 
+/// Highlights a standalone code snippet (e.g. from a Markdown fenced block) using
+/// a language tag such as `"rust"`, `"python"`, `"c++"`, or `"bash"`.
+pub fn highlight_code_snippet(
+    lang_hint: &str,
+    content: &str,
+    max_lines: usize,
+    is_dark: bool,
+) -> (String, Vec<Vec<HighlightSpan>>) {
+    let ss = syntax_set();
+    let token = lang_hint.split_whitespace().next().unwrap_or("").trim();
+    let syntax = if token.is_empty() {
+        ss.find_syntax_plain_text()
+    } else {
+        ss.find_syntax_by_token(token)
+            .or_else(|| ss.find_syntax_by_extension(&token.to_ascii_lowercase()))
+            .or_else(|| ss.find_syntax_by_name(token))
+            .unwrap_or_else(|| ss.find_syntax_plain_text())
+    };
+    let highlighted = highlight_with_syntax(syntax, content, max_lines, is_dark);
+    (highlighted.language_name, highlighted.lines)
+}
+
 /// Highlights up to `max_lines` of `content` with persistent multi-line grammar state.
 pub fn highlight_document(
     path: &Path,
@@ -133,8 +155,17 @@ pub fn highlight_document(
     is_dark: bool,
 ) -> HighlightedDocument {
     let first_line = content.lines().next().unwrap_or("");
-    let ss = syntax_set();
     let syntax = resolve_syntax(path, first_line);
+    highlight_with_syntax(syntax, content, max_lines, is_dark)
+}
+
+fn highlight_with_syntax(
+    syntax: &'static SyntaxReference,
+    content: &str,
+    max_lines: usize,
+    is_dark: bool,
+) -> HighlightedDocument {
+    let ss = syntax_set();
     let theme = theme_for_mode(is_dark);
     let fallback_fg = default_fg_rgb(theme, is_dark);
 

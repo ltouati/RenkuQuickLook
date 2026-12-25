@@ -10,6 +10,7 @@
 
 use crate::bridge::{self, DecodedImage, MAX_PREVIEW_IMAGE_DIM};
 use crate::format::{format_iec_bytes, format_modified_utc};
+use crate::markdown::{MarkdownBlock, parse_markdown};
 use crate::syntax::{HighlightSpan, highlight_document, is_known_code_file};
 use std::fs::File;
 use std::io::Read;
@@ -21,6 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const MAX_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
 /// Hard cap on lines displayed in text/source previews.
 pub const MAX_TEXT_PREVIEW_LINES: usize = 400;
+/// Hard cap on rendered blocks in a Markdown document preview.
+pub const MAX_MARKDOWN_BLOCKS: usize = 250;
 /// Hard cap on directory entries scanned for folder previews.
 pub const MAX_FOLDER_SCAN_ENTRIES: usize = 500;
 /// Hard cap on bytes read into memory for pure-Rust image decoding (32 MiB).
@@ -41,6 +44,12 @@ pub enum PreviewBody {
     Text {
         language_name: String,
         lines: Vec<Vec<HighlightSpan>>,
+        truncated: bool,
+        total_lines: usize,
+    },
+    Markdown {
+        blocks: Vec<MarkdownBlock>,
+        source_lines: Vec<Vec<HighlightSpan>>,
         truncated: bool,
         total_lines: usize,
     },
@@ -84,7 +93,8 @@ impl PreviewDocument {
                 let (w, h) = original_dims.unwrap_or((image.width, image.height));
                 format!("{w} × {h} · {}", self.size_label)
             }
-            PreviewBody::Text { total_lines, .. } => {
+            PreviewBody::Text { total_lines, .. }
+            | PreviewBody::Markdown { total_lines, .. } => {
                 format!("{total_lines} {tr_lines} · {}", self.size_label)
             }
             PreviewBody::Folder { item_count, capped, .. } => {
@@ -532,6 +542,28 @@ impl QuickLookProvider for TextMarkdownProvider {
         }
         let content = String::from_utf8_lossy(&raw);
         let highlighted = highlight_document(path, &content, MAX_TEXT_PREVIEW_LINES, opts.dark_mode);
+        let is_markdown = matches!(meta.ext.as_str(), "md" | "markdown")
+            || meta.mime_type == "text/markdown";
+
+        if is_markdown {
+            let blocks = parse_markdown(&content, opts.dark_mode, MAX_MARKDOWN_BLOCKS);
+            return Some(PreviewDocument {
+                path: path.to_path_buf(),
+                file_name: meta.file_name.clone(),
+                kind_key: "File",
+                format_label: "Markdown".to_string(),
+                size_bytes: meta.size_bytes,
+                size_label: meta.size_label.clone(),
+                modified_label: meta.modified_label.clone(),
+                mime_type: meta.mime_type.clone(),
+                body: PreviewBody::Markdown {
+                    blocks,
+                    source_lines: highlighted.lines,
+                    truncated: truncated || highlighted.total_lines > MAX_TEXT_PREVIEW_LINES,
+                    total_lines: highlighted.total_lines,
+                },
+            });
+        }
 
         Some(PreviewDocument {
             path: path.to_path_buf(),
@@ -733,6 +765,35 @@ mod tests {
                 assert!(!lines[0].is_empty());
             }
             other => panic!("expected Text preview, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_files_render_as_structured_markdown_with_source_fallback() {
+        let dir = std::env::temp_dir().join("renku_ql_md_provider_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let md_path = dir.join("guide.md");
+        std::fs::write(&md_path, "# Hello\n\n```rust\nlet x = 1;\n```\n").unwrap();
+
+        let engine = QuickLookEngine::default_renku();
+        let cancel = AtomicBool::new(false);
+        let doc = engine.load_preview(&md_path, 0, &cancel).expect("md preview");
+        match doc.body {
+            PreviewBody::Markdown {
+                blocks,
+                source_lines,
+                ..
+            } => {
+                assert_eq!(blocks.len(), 2);
+                assert!(matches!(blocks[0], MarkdownBlock::Heading { level: 1, .. }));
+                assert!(matches!(blocks[1], MarkdownBlock::CodeBlock { .. }));
+                assert!(!source_lines.is_empty());
+            }
+            other => panic!("expected Markdown preview, got {other:?}"),
         }
 
         let _ = std::fs::remove_dir_all(&dir);

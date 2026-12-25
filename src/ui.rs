@@ -19,7 +19,9 @@ use renku_kit::{
 use renku_quicklook::bridge::{DecodedImage, TrackerIpcEvent, TrackerIpcGuard};
 use renku_quicklook::format::{SiblingList, step_zoom};
 use renku_quicklook::i18n::Catalog;
+use renku_quicklook::markdown::{InlineRun, InlineStyle, MarkdownBlock};
 use renku_quicklook::providers::{PreviewBody, PreviewDocument, PreviewOptions, QuickLookEngine};
+use renku_quicklook::syntax::HighlightSpan;
 use smallvec::smallvec;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -42,6 +44,7 @@ pub struct QuickLookView {
     cancel_flag: Arc<AtomicBool>,
     ipc: TrackerIpcGuard,
     pending_title: Option<String>,
+    show_markdown_source: bool,
 }
 
 impl QuickLookView {
@@ -59,7 +62,7 @@ impl QuickLookView {
             if this.theme.is_dark() != was_dark
                 && matches!(
                     this.document.as_ref().map(|d| &d.body),
-                    Some(PreviewBody::Text { .. })
+                    Some(PreviewBody::Text { .. } | PreviewBody::Markdown { .. })
                 )
             {
                 let cur = this.siblings.current_path().to_path_buf();
@@ -88,6 +91,7 @@ impl QuickLookView {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             ipc,
             pending_title: None,
+            show_markdown_source: false,
         };
         let target = view.siblings.current_path().to_path_buf();
         view.load_path(&target, initial_page);
@@ -100,6 +104,7 @@ impl QuickLookView {
         self.cancel_flag = Arc::new(AtomicBool::new(false));
         self.pdf_page = page;
         self.scrollbar.offset = 0;
+        self.show_markdown_source = false;
 
         let doc = self.engine.load_preview_with_options(
             path,
@@ -263,6 +268,413 @@ impl QuickLookView {
         }
     }
 
+    fn render_code_lines(
+        &mut self,
+        lines: &[Vec<HighlightSpan>],
+        truncated: bool,
+        vp_h: f32,
+    ) -> gpui::Div {
+        let m = self.theme.metrics();
+        let line_h = (m.plain_font + 6.0).max(18.0);
+        let visible = ((vp_h - 32.0) / line_h).floor().max(1.0) as usize;
+        self.scrollbar.update_bounds(lines.len(), visible);
+
+        let start = self.scrollbar.offset;
+        let end = (start + self.scrollbar.visible_items).min(lines.len());
+        let mut col = div()
+            .size_full()
+            .bg(rgb(self.theme.doc_bg))
+            .font_family("Noto Sans Mono")
+            .px(px(14.0))
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .overflow_hidden();
+
+        let gutter_fg = tint_color(self.theme.doc_text, 0.55);
+        for (i, spans) in lines[start..end].iter().enumerate() {
+            let line_no = start + i + 1;
+            let mut row = div()
+                .w_full()
+                .h(px(line_h))
+                .flex_shrink_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w(px(44.0))
+                        .pr(px(10.0))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_right()
+                        .text_size(px(m.sub_font))
+                        .text_color(rgb(gutter_fg))
+                        .child(format!("{line_no}")),
+                );
+            let mut text_row = div()
+                .flex_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .overflow_hidden();
+            for span in spans {
+                let mut el = div()
+                    .whitespace_nowrap()
+                    .text_size(px(m.plain_font))
+                    .text_color(rgb(span.fg_rgb));
+                if span.bold {
+                    el = el.font_weight(gpui::FontWeight::BOLD);
+                }
+                if span.italic {
+                    el = el.italic();
+                }
+                text_row = text_row.child(el.child(span.text.clone()));
+            }
+            row = row.child(text_row);
+            col = col.child(row);
+        }
+
+        if truncated && end >= lines.len() {
+            col = col.child(
+                div()
+                    .mt(px(6.0))
+                    .text_size(px(m.sub_font))
+                    .text_color(rgb(gutter_fg))
+                    .child(self.catalog.tr("Truncated at 64 KiB preview limit").to_string()),
+            );
+        }
+        col
+    }
+
+    fn render_inline_runs(
+        &self,
+        runs: &[InlineRun],
+        font_size: f32,
+        base_color: u32,
+        force_bold: bool,
+    ) -> gpui::Div {
+        let is_dark = self.theme.is_dark();
+        let link_color = if is_dark { 0x6ca6e8 } else { 0x336698 };
+        let muted_color = tint_color(base_color, 0.62);
+        let pill_bg = if is_dark { 0x2c3038 } else { 0xf0f2f5 };
+        let pill_border = if is_dark { 0x434955 } else { 0xd8dce2 };
+        let code_fg = if is_dark { 0xe5c07b } else { 0xa626a4 };
+
+        let mut container = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_y(px(2.0));
+
+        for run in runs {
+            if run.style == InlineStyle::Code {
+                container = container.child(
+                    div()
+                        .mx(px(2.0))
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(pill_bg))
+                        .border_1()
+                        .border_color(rgb(pill_border))
+                        .font_family("Noto Sans Mono")
+                        .whitespace_nowrap()
+                        .text_size(px((font_size - 1.0).max(10.5)))
+                        .text_color(rgb(code_fg))
+                        .child(run.text.clone()),
+                );
+                continue;
+            }
+
+            // Split into word tokens (preserving trailing whitespace) so GPUI wraps naturally.
+            let mut token = String::new();
+            for ch in run.text.chars() {
+                token.push(ch);
+                if ch.is_whitespace() {
+                    container = container.child(style_inline_word(
+                        std::mem::take(&mut token),
+                        run.style,
+                        font_size,
+                        base_color,
+                        link_color,
+                        muted_color,
+                        force_bold,
+                    ));
+                }
+            }
+            if !token.is_empty() {
+                container = container.child(style_inline_word(
+                    token,
+                    run.style,
+                    font_size,
+                    base_color,
+                    link_color,
+                    muted_color,
+                    force_bold,
+                ));
+            }
+        }
+        container
+    }
+
+    fn render_markdown_document(
+        &mut self,
+        blocks: &[MarkdownBlock],
+        truncated: bool,
+        vp_h: f32,
+    ) -> gpui::Div {
+        let m = self.theme.metrics();
+        let is_dark = self.theme.is_dark();
+        let visible_blocks = ((vp_h / 42.0).floor().max(3.0)) as usize;
+        self.scrollbar.update_bounds(blocks.len(), visible_blocks);
+
+        let start = self.scrollbar.offset.min(blocks.len());
+        let rule_color = if is_dark { 0x3b3f47 } else { 0xd8dce2 };
+        let code_bg = if is_dark { 0x24272e } else { 0xf6f8fa };
+        let code_hdr_bg = if is_dark { 0x2d313a } else { 0xebeff4 };
+        let code_border = if is_dark { 0x404652 } else { 0xd0d7de };
+        let accent = if is_dark { 0x6ca6e8 } else { 0x336698 };
+        let quote_bg = if is_dark { 0x252a32 } else { 0xf4f7fb };
+        let quote_fg = tint_color(self.theme.doc_text, 0.72);
+        let sub_fg = tint_color(self.theme.doc_text, 0.58);
+
+        let mut col = div()
+            .size_full()
+            .bg(rgb(self.theme.doc_bg))
+            .px(px(24.0))
+            .py(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .overflow_hidden();
+
+        for block in &blocks[start..] {
+            match block {
+                MarkdownBlock::Heading { level, runs } => {
+                    let (sz, show_rule) = match *level {
+                        1 => (m.heading_font + 6.0, true),
+                        2 => (m.heading_font + 2.0, true),
+                        3 => (m.plain_font + 2.5, false),
+                        _ => (m.plain_font + 1.0, false),
+                    };
+                    let mut h = div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .pt(px(if *level == 1 { 0.0 } else { 4.0 }))
+                        .child(self.render_inline_runs(runs, sz, self.theme.doc_text, true));
+                    if show_rule {
+                        h = h
+                            .pb(px(5.0))
+                            .border_b_1()
+                            .border_color(rgb(rule_color));
+                    }
+                    col = col.child(h);
+                }
+                MarkdownBlock::Paragraph { runs } => {
+                    col = col.child(div().w_full().flex_shrink_0().child(
+                        self.render_inline_runs(runs, m.plain_font + 0.5, self.theme.doc_text, false),
+                    ));
+                }
+                MarkdownBlock::CodeBlock { language, lines } => {
+                    let line_h = (m.plain_font + 4.5).max(16.5);
+                    let mut card = div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .rounded(px(4.0))
+                        .bg(rgb(code_bg))
+                        .border_1()
+                        .border_color(rgb(code_border))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden();
+
+                    if !language.is_empty() && language != "Plain Text" {
+                        card = card.child(
+                            div()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(3.0))
+                                .bg(rgb(code_hdr_bg))
+                                .border_b_1()
+                                .border_color(rgb(code_border))
+                                .text_size(px(m.sub_font))
+                                .text_color(rgb(sub_fg))
+                                .child(language.clone()),
+                        );
+                    }
+
+                    let mut body = div()
+                        .w_full()
+                        .font_family("Noto Sans Mono")
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .flex()
+                        .flex_col();
+                    for line_spans in lines {
+                        let mut line_row = div()
+                            .w_full()
+                            .h(px(line_h))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .overflow_hidden();
+                        for span in line_spans {
+                            let mut el = div()
+                                .whitespace_nowrap()
+                                .text_size(px((m.plain_font - 0.5).max(11.0)))
+                                .text_color(rgb(span.fg_rgb));
+                            if span.bold {
+                                el = el.font_weight(gpui::FontWeight::BOLD);
+                            }
+                            if span.italic {
+                                el = el.italic();
+                            }
+                            line_row = line_row.child(el.child(span.text.clone()));
+                        }
+                        body = body.child(line_row);
+                    }
+                    card = card.child(body);
+                    col = col.child(card);
+                }
+                MarkdownBlock::ListItem {
+                    depth,
+                    marker,
+                    runs,
+                } => {
+                    let indent = 6.0 + f32::from(*depth) * 18.0;
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .pl(px(indent))
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .min_w(px(14.0))
+                                    .text_size(px(m.plain_font + 0.5))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(accent))
+                                    .child(marker.clone()),
+                            )
+                            .child(div().flex_1().child(self.render_inline_runs(
+                                runs,
+                                m.plain_font + 0.5,
+                                self.theme.doc_text,
+                                false,
+                            ))),
+                    );
+                }
+                MarkdownBlock::BlockQuote { runs } => {
+                    col = col.child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .bg(rgb(quote_bg))
+                            .rounded(px(3.0))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_row()
+                            .child(div().w(px(4.0)).flex_shrink_0().bg(rgb(accent)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .px(px(12.0))
+                                    .py(px(8.0))
+                                    .italic()
+                                    .child(self.render_inline_runs(
+                                        runs,
+                                        m.plain_font + 0.5,
+                                        quote_fg,
+                                        false,
+                                    )),
+                            ),
+                    );
+                }
+                MarkdownBlock::Table { headers, rows } => {
+                    let mut tbl = div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .rounded(px(3.0))
+                        .border_1()
+                        .border_color(rgb(code_border))
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden();
+
+                    if !headers.is_empty() {
+                        let mut hdr_row = div()
+                            .w_full()
+                            .bg(rgb(code_hdr_bg))
+                            .border_b_1()
+                            .border_color(rgb(code_border))
+                            .flex()
+                            .flex_row();
+                        for cell in headers {
+                            hdr_row = hdr_row.child(
+                                div()
+                                    .flex_1()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_size(px(m.plain_font))
+                                    .text_color(rgb(self.theme.doc_text))
+                                    .child(cell.clone()),
+                            );
+                        }
+                        tbl = tbl.child(hdr_row);
+                    }
+
+                    for (r_idx, r) in rows.iter().enumerate() {
+                        let mut body_row = div().w_full().flex().flex_row();
+                        if r_idx + 1 < rows.len() {
+                            body_row = body_row.border_b_1().border_color(rgb(rule_color));
+                        }
+                        if r_idx % 2 == 1 {
+                            body_row = body_row.bg(rgb(code_bg));
+                        }
+                        for cell in r {
+                            body_row = body_row.child(
+                                div()
+                                    .flex_1()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .text_size(px(m.plain_font))
+                                    .text_color(rgb(self.theme.doc_text))
+                                    .child(cell.clone()),
+                            );
+                        }
+                        tbl = tbl.child(body_row);
+                    }
+                    col = col.child(tbl);
+                }
+                MarkdownBlock::ThematicBreak => {
+                    col = col.child(div().w_full().flex_shrink_0().py(px(4.0)).child(
+                        renku_separator(&self.theme),
+                    ));
+                }
+            }
+        }
+
+        if truncated {
+            col = col.child(
+                div()
+                    .mt(px(4.0))
+                    .text_size(px(m.sub_font))
+                    .text_color(rgb(sub_fg))
+                    .child(self.catalog.tr("Truncated at 64 KiB preview limit").to_string()),
+            );
+        }
+        col
+    }
+
     fn render_viewport(&mut self, vp_w: f32, vp_h: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let m = self.theme.metrics();
         let mat_bg = if self.theme.is_dark() {
@@ -415,78 +827,18 @@ impl QuickLookView {
             }
             PreviewBody::Text {
                 lines, truncated, ..
+            } => self.render_code_lines(lines, *truncated, vp_h),
+            PreviewBody::Markdown {
+                blocks,
+                source_lines,
+                truncated,
+                ..
             } => {
-                let line_h = (m.plain_font + 6.0).max(18.0);
-                let visible = ((vp_h - 32.0) / line_h).floor().max(1.0) as usize;
-                self.scrollbar.update_bounds(lines.len(), visible);
-
-                let start = self.scrollbar.offset;
-                let end = (start + self.scrollbar.visible_items).min(lines.len());
-                let mut col = div()
-                    .size_full()
-                    .bg(rgb(self.theme.doc_bg))
-                    .font_family("Noto Sans Mono")
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden();
-
-                let gutter_fg = tint_color(self.theme.doc_text, 0.55);
-                for (i, spans) in lines[start..end].iter().enumerate() {
-                    let line_no = start + i + 1;
-                    let mut row = div()
-                        .w_full()
-                        .h(px(line_h))
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .w(px(44.0))
-                                .pr(px(10.0))
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .text_right()
-                                .text_size(px(m.sub_font))
-                                .text_color(rgb(gutter_fg))
-                                .child(format!("{line_no}")),
-                        );
-                    let mut text_row = div()
-                        .flex_1()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .overflow_hidden();
-                    for span in spans {
-                        let mut el = div()
-                            .whitespace_nowrap()
-                            .text_size(px(m.plain_font))
-                            .text_color(rgb(span.fg_rgb));
-                        if span.bold {
-                            el = el.font_weight(gpui::FontWeight::BOLD);
-                        }
-                        if span.italic {
-                            el = el.italic();
-                        }
-                        text_row = text_row.child(el.child(span.text.clone()));
-                    }
-                    row = row.child(text_row);
-                    col = col.child(row);
+                if self.show_markdown_source {
+                    self.render_code_lines(source_lines, *truncated, vp_h)
+                } else {
+                    self.render_markdown_document(blocks, *truncated, vp_h)
                 }
-
-                if *truncated && end >= lines.len() {
-                    col = col.child(
-                        div()
-                            .mt(px(6.0))
-                            .text_size(px(m.sub_font))
-                            .text_color(rgb(gutter_fg))
-                            .child(self.catalog.tr("Truncated at 64 KiB preview limit").to_string()),
-                    );
-                }
-                col
             }
             PreviewBody::Media { details, .. } => {
                 self.scrollbar.update_bounds(0, 1);
@@ -802,6 +1154,10 @@ impl Render for QuickLookView {
             .document
             .as_ref()
             .is_some_and(PreviewDocument::is_image_or_pdf);
+        let is_markdown = matches!(
+            self.document.as_ref().map(|d| &d.body),
+            Some(PreviewBody::Markdown { .. })
+        );
         let has_multi_page = matches!(
             self.document.as_ref().map(|d| &d.body),
             Some(PreviewBody::Pdf { total_pages, .. }) if *total_pages > 1
@@ -833,6 +1189,23 @@ impl Render for QuickLookView {
             .unwrap_or_else(|| cur_path.display().to_string());
 
         let mut right_controls = div().flex().flex_row().items_center().gap(px(6.0));
+        if is_markdown {
+            let toggle_label = if self.show_markdown_source {
+                self.catalog.tr("Preview").to_string()
+            } else {
+                self.catalog.tr("Source").to_string()
+            };
+            right_controls = right_controls.child(renku_button(
+                &self.theme,
+                toggle_label,
+                ButtonStyle::Compact,
+                cx.listener(|this, _ev, _win, cx| {
+                    this.show_markdown_source = !this.show_markdown_source;
+                    this.scrollbar.offset = 0;
+                    cx.notify();
+                }),
+            ));
+        }
         if has_multi_page {
             right_controls = right_controls
                 .child(renku_button(
@@ -1007,4 +1380,37 @@ impl Render for QuickLookView {
                     ),
             )
     }
+}
+
+fn style_inline_word(
+    word: String,
+    style: InlineStyle,
+    font_size: f32,
+    base_color: u32,
+    link_color: u32,
+    muted_color: u32,
+    force_bold: bool,
+) -> gpui::Div {
+    let color = match style {
+        InlineStyle::Link => link_color,
+        InlineStyle::Strikethrough => muted_color,
+        _ => base_color,
+    };
+    let mut el = div()
+        .whitespace_nowrap()
+        .text_size(px(font_size))
+        .text_color(rgb(color));
+    if force_bold || matches!(style, InlineStyle::Bold | InlineStyle::BoldItalic) {
+        el = el.font_weight(gpui::FontWeight::BOLD);
+    }
+    if matches!(style, InlineStyle::Italic | InlineStyle::BoldItalic) {
+        el = el.italic();
+    }
+    if style == InlineStyle::Link {
+        el = el.underline();
+    }
+    if style == InlineStyle::Strikethrough {
+        el = el.line_through();
+    }
+    el.child(word)
 }

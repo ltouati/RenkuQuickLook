@@ -23,3 +23,5 @@ Location	QuickLook		場所
 No BFS attributes	QuickLook		BFS 属性なし
 Unable to preview file	QuickLook		ファイルをプレビューできません
 No file selected	QuickLook		ファイルが選択されていません
+Source	QuickLook	Toolbar toggle to view raw Markdown source	ソース
+Preview	QuickLook	Toolbar toggle to view rendered Markdown	プレビュー

@@ -23,3 +23,5 @@ Location	QuickLook		Emplacement
 No BFS attributes	QuickLook		Aucun attribut BFS
 Unable to preview file	QuickLook		Impossible de previsualiser le fichier
 No file selected	QuickLook		Aucun fichier selectionne
+Source	QuickLook	Toolbar toggle to view raw Markdown source	Source
+Preview	QuickLook	Toolbar toggle to view rendered Markdown	Aperçu
