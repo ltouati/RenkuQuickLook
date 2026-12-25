@@ -287,8 +287,7 @@ dependencies = [
 [[package]]
 name = "blade-graphics"
 version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e71cfb73b98eb9f58ee84048aa1bdf4e7497fd20c141b57523499fa066b48fed"
+source = "git+https://github.com/ltouati/blade?branch=renku-scanout#73b1aaccf0b572a28c2d37515997e52dd9d93313"
 dependencies = [
  "ash",
  "ash-window",
@@ -1192,7 +1191,7 @@ dependencies = [
 [[package]]
 name = "gpui-renku"
 version = "0.1.0"
-source = "git+https://github.com/ltouati/renku-gpui?branch=main#24b8ac32e6ca0d8f8f6412d3a1c2439a23c76040"
+source = "git+https://github.com/ltouati/renku-gpui?branch=main#18615c0ee8578494615cf985f03885169eac199f"
 dependencies = [
  "anyhow",
  "blade-graphics",
@@ -2803,7 +2802,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "renku-kit"
 version = "0.1.0"
-source = "git+https://github.com/ltouati/renku-gpui?branch=main#24b8ac32e6ca0d8f8f6412d3a1c2439a23c76040"
+source = "git+https://github.com/ltouati/renku-gpui?branch=main#18615c0ee8578494615cf985f03885169eac199f"
 dependencies = [
  "gpui",
  "image",
@@ -2832,7 +2831,7 @@ dependencies = [
 [[package]]
 name = "renku-window"
 version = "0.1.0"
-source = "git+https://github.com/ltouati/renku-gpui?branch=main#24b8ac32e6ca0d8f8f6412d3a1c2439a23c76040"
+source = "git+https://github.com/ltouati/renku-gpui?branch=main#18615c0ee8578494615cf985f03885169eac199f"
 dependencies = [
  "cc",
 ]
