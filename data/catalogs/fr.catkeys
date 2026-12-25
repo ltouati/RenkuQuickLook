@@ -5,24 +5,24 @@ Next File	QuickLook		Fichier suivant
 Close	QuickLook		Fermer
 Page	QuickLook		Page
 of	QuickLook		sur
-Modified	QuickLook		Modifie
+Modified	QuickLook		Modifié
 Image	QuickLook		Image
 PDF Document	QuickLook		Document PDF
-Audio / Video	QuickLook		Audio / Video
+Audio / Video	QuickLook		Audio / Vidéo
 Folder	QuickLook		Dossier
 File	QuickLook		Fichier
-items	QuickLook		elements
+items	QuickLook		éléments
 lines	QuickLook		lignes
-Truncated at 64 KiB preview limit	QuickLook		Tronque a la limite d'apercu de 64 Kio
-File Details	QuickLook		Details du fichier
+Truncated at 64 KiB preview limit	QuickLook		Tronqué à la limite d'aperçu de 64 Kio
+File Details	QuickLook		Détails du fichier
 BFS Attributes	QuickLook		Attributs BFS
 MIME Type	QuickLook		Type MIME
 Permissions	QuickLook		Permissions
 Size	QuickLook		Taille
 Location	QuickLook		Emplacement
 No BFS attributes	QuickLook		Aucun attribut BFS
-Unable to preview file	QuickLook		Impossible de previsualiser le fichier
-No file selected	QuickLook		Aucun fichier selectionne
+Unable to preview file	QuickLook		Impossible de prévisualiser le fichier
+No file selected	QuickLook		Aucun fichier sélectionné
 Source	QuickLook	Toolbar toggle to view raw Markdown source	Source
 Preview	QuickLook	Toolbar toggle to view rendered Markdown	Aperçu
 Pages	QuickLook	Status bar hint for PDF page navigation	Pages

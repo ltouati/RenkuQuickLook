@@ -147,6 +147,21 @@ impl PanZoomState {
     }
 }
 
+/// Formats a file's parent directory concisely for the status bar, abbreviating
+/// `/boot/home` (or `$HOME`) to `~` and omitting the filename already displayed
+/// in the window's title tab.
+pub fn format_status_location(path: &Path) -> String {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(path);
+    let raw = dir.to_string_lossy();
+    if raw == "/boot/home" {
+        return "~".to_string();
+    }
+    if let Some(rest) = raw.strip_prefix("/boot/home/") {
+        return format!("~/{rest}");
+    }
+    raw.into_owned()
+}
+
 /// Formats byte counts in IEC binary units (`B`, `KiB`, `MiB`, `GiB`).
 pub fn format_iec_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -276,6 +291,12 @@ mod tests {
         assert_eq!(format_iec_bytes(3 * 1024 * 1024 * 1024), "3.0 GiB");
         assert_eq!(unix_secs_to_utc_minute(0), "1970-01-01 00:00");
         assert_eq!(unix_secs_to_utc_minute(1_766_677_200), "2025-12-25 15:40");
+        assert_eq!(
+            format_status_location(Path::new("/boot/home/Desktop/QuickLook Test/file.pdf")),
+            "~/Desktop/QuickLook Test"
+        );
+        assert_eq!(format_status_location(Path::new("/boot/home/file.txt")), "~");
+        assert_eq!(format_status_location(Path::new("/tmp/sample.rs")), "/tmp");
     }
 
     #[test]

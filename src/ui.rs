@@ -27,7 +27,7 @@ use renku_quicklook::bridge::{
     wait_for_tracker_ipc,
 };
 use renku_quicklook::format::{
-    PanZoomState, SiblingList, format_iec_bytes, pdf_target_render_dim,
+    PanZoomState, SiblingList, format_iec_bytes, format_status_location, pdf_target_render_dim,
 };
 use renku_quicklook::i18n::Catalog;
 use renku_quicklook::loader::{
@@ -2048,7 +2048,7 @@ impl QuickLookView {
             tint_color(self.theme.panel_bg, 0.96)
         };
         let border_col = tint_color(self.theme.panel_bg, B_DARKEN_3_TINT);
-        let muted_fg = tint_color(self.theme.panel_text, 0.58);
+        let muted_fg = muted_panel_text(&self.theme);
         let sel_bg = self.theme.list_selected_bg;
         let sel_fg = self.theme.list_selected_text;
 
@@ -2221,7 +2221,7 @@ impl QuickLookView {
             .child(
                 div()
                     .text_size(px(m.sub_font))
-                    .text_color(rgb(tint_color(self.theme.panel_text, 0.62)))
+                    .text_color(rgb(muted_panel_text(&self.theme)))
                     .child(self.catalog.tr("Loading…").to_string()),
             )
     }
@@ -2949,26 +2949,28 @@ impl Render for QuickLookView {
         let primary_label = self.catalog.tr("Open").to_string();
 
         let status_left = if show_loading || (self.loading.is_some() && self.document.is_none()) {
-            cur_path.display().to_string()
+            format_status_location(&cur_path)
         } else {
             self.document
                 .as_ref()
                 .map(|d| {
                     let kind_tr = self.catalog.tr(d.kind_key);
                     let fmt_tr = self.catalog.tr(&d.format_label);
-                    let type_part = if kind_tr.eq_ignore_ascii_case(fmt_tr) {
-                        kind_tr.to_string()
+                    let type_part = if kind_tr.eq_ignore_ascii_case(fmt_tr)
+                        || fmt_tr.starts_with("PDF ")
+                    {
+                        fmt_tr.to_string()
                     } else {
                         format!("{kind_tr} · {fmt_tr}")
                     };
                     format!(
-                        "{type_part}  |  {} {}  |  {}",
+                        "{type_part}  ·  {} {}  ·  {}",
                         self.catalog.tr("Modified"),
                         d.modified_label,
-                        d.path.display()
+                        format_status_location(&d.path)
                     )
                 })
-                .unwrap_or_else(|| cur_path.display().to_string())
+                .unwrap_or_else(|| format_status_location(&cur_path))
         };
 
         let mut right_controls = div().flex().flex_row().items_center().gap(px(6.0));
@@ -3207,7 +3209,7 @@ impl Render for QuickLookView {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_size(px(m.sub_font))
-                            .text_color(rgb(tint_color(self.theme.panel_text, 0.72)))
+                            .text_color(rgb(muted_panel_text(&self.theme)))
                             .child(status_left),
                     )
                     .child({
@@ -3277,6 +3279,19 @@ impl Render for QuickLookView {
         }
         root
     }
+}
+
+/// Theme-aware secondary panel text color (blends cleanly toward `panel_bg`
+/// in both Light and Dark themes rather than brightening in Dark mode).
+fn muted_panel_text(theme: &HaikuTheme) -> u32 {
+    let blend = |fg: u32, bg: u32, shift: u32| -> u32 {
+        let a = ((fg >> shift) & 0xff) as f32;
+        let b = ((bg >> shift) & 0xff) as f32;
+        (a + (b - a) * 0.36).round().clamp(0.0, 255.0) as u32
+    };
+    (blend(theme.panel_text, theme.panel_bg, 16) << 16)
+        | (blend(theme.panel_text, theme.panel_bg, 8) << 8)
+        | blend(theme.panel_text, theme.panel_bg, 0)
 }
 
 fn render_compact_tool_button<F>(

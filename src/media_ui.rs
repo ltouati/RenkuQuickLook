@@ -521,7 +521,7 @@ pub fn render_audio_stage(
                 div()
                     .text_size(px(17.0))
                     .text_color(rgb(TEXT_MUTED))
-                    .child(format!("{duration_label} :")),
+                    .child(format!("{duration_label}:")),
             )
             .child(
                 div()

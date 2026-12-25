@@ -1,28 +1,28 @@
 1	German	application/x-vnd.RenkuOS-QuickLook	0
-Open	QuickLook		Oeffnen
+Open	QuickLook		Öffnen
 Play	QuickLook		Abspielen
-Next File	QuickLook		Naechste Datei
-Close	QuickLook		Schliessen
+Next File	QuickLook		Nächste Datei
+Close	QuickLook		Schließen
 Page	QuickLook		Seite
 of	QuickLook		von
-Modified	QuickLook		Geaendert
+Modified	QuickLook		Geändert
 Image	QuickLook		Bild
 PDF Document	QuickLook		PDF-Dokument
 Audio / Video	QuickLook		Audio / Video
 Folder	QuickLook		Ordner
 File	QuickLook		Datei
-items	QuickLook		Eintraege
+items	QuickLook		Einträge
 lines	QuickLook		Zeilen
 Truncated at 64 KiB preview limit	QuickLook		Bei 64 KiB Vorschaugrenze abgeschnitten
 File Details	QuickLook		Dateidetails
 BFS Attributes	QuickLook		BFS-Attribute
 MIME Type	QuickLook		MIME-Typ
 Permissions	QuickLook		Berechtigungen
-Size	QuickLook		Groesse
+Size	QuickLook		Größe
 Location	QuickLook		Pfad
 No BFS attributes	QuickLook		Keine BFS-Attribute
-Unable to preview file	QuickLook		Vorschau nicht verfuegbar
-No file selected	QuickLook		Keine Datei ausgewaehlt
+Unable to preview file	QuickLook		Vorschau nicht verfügbar
+No file selected	QuickLook		Keine Datei ausgewählt
 Source	QuickLook	Toolbar toggle to view raw Markdown source	Quelltext
 Preview	QuickLook	Toolbar toggle to view rendered Markdown	Vorschau
 Pages	QuickLook	Status bar hint for PDF page navigation	Seiten

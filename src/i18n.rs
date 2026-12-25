@@ -93,11 +93,15 @@ mod tests {
     fn loads_builtin_catalogs_and_falls_back_to_english() {
         let fr = Catalog::for_locale("fr_FR.UTF-8");
         assert_eq!(fr.tr("Open"), "Ouvrir");
+        assert_eq!(fr.tr("Modified"), "Modifié");
         assert_eq!(fr.tr("Next File"), "Fichier suivant");
         assert_eq!(fr.tr("Close"), "Fermer");
         assert_eq!(fr.tr("Loading…"), "Chargement…");
 
-        assert_eq!(Catalog::for_locale("de_DE").tr("Loading…"), "Wird geladen…");
+        let de = Catalog::for_locale("de_DE");
+        assert_eq!(de.tr("Open"), "Öffnen");
+        assert_eq!(de.tr("Modified"), "Geändert");
+        assert_eq!(de.tr("Loading…"), "Wird geladen…");
         assert_eq!(Catalog::for_locale("es_ES").tr("Loading…"), "Cargando…");
         assert_eq!(Catalog::for_locale("ja_JP").tr("Loading…"), "読み込み中…");
 

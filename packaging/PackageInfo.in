@@ -2,7 +2,7 @@ name			renku_quicklook
 version			@VERSION@-1
 architecture	x86_64
 summary			"Space-bar Quick Look file previewer for RenkuOS built on GPUI"
-description		"RenkuQuickLook is a fast file previewer for RenkuOS Tracker built in Rust with GPUI (gpui.rs), renku-kit, and Haiku BTranslationRoster. Supports images (PNG/JPEG/WebP/AVIF/JXL/RAW/HEIC/HVIF), PDFs, syntax-highlighted text/code/Markdown, media metadata, folders, BFS attributes, live Space-bar Tracker IPC, and .catkeys localization."
+description		"RenkuQuickLook is a fast Space-bar file previewer for RenkuOS Tracker built in Rust with GPUI (gpui.rs), renku-kit, and Haiku BTranslationRoster. Supports static and animated images (PNG/JPEG/GIF/WebP/AVIF/JXL/RAW/HEIC/HVIF), SVG/SVGZ vectors, TrueType/OpenType font specimens, CSV/TSV tables, multi-page PDFs with zoom-adaptive rasterization, formatted Markdown, 150+ language syntax highlighting, inline Media Kit audio/video playback, fullscreen, clipboard copy, Open With app selection, byte-bounded idle prefetching, live Tracker IPC, and .catkeys localization."
 packager		"RenkuOS Contributors <contributors@renkuos.org>"
 vendor			"RenkuOS"
 licenses {

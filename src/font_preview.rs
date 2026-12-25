@@ -182,14 +182,15 @@ pub fn render_font_bytes(data: &[u8], dark_mode: bool) -> Option<FontSpecimen> {
         );
         canvas.draw_hline(pad as usize, w - pad as usize, 274, rule);
 
-        // Multi-size typographic waterfall
+        // Multi-size typographic waterfall (sizes tuned so even heavy display faces
+        // render the complete pangram with comfortable right margin).
         const PANGRAM: &str = "The quick brown fox jumps over the lazy dog.";
         let waterfall = [
             (14.0, 316.0),
             (18.0, 356.0),
-            (24.0, 404.0),
-            (32.0, 464.0),
-            (42.0, 536.0),
+            (22.0, 402.0),
+            (28.0, 456.0),
+            (34.0, 520.0),
         ];
         for (sz, y) in waterfall {
             let tag = format!("{:.0}", sz);
