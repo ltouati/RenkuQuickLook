@@ -35,3 +35,9 @@ Playback unavailable	QuickLook	Fallback message when Media Kit decoder cannot op
 Stereo	QuickLook	Audio channel layout label	ステレオ
 Mono	QuickLook	Audio channel layout label	モノラル
 Loading…	QuickLook	Status label shown while decoding a preview in the background	読み込み中…
+Vector Graphic	QuickLook	Preview kind label for SVG vector files	ベクター画像
+Font	QuickLook	Preview kind label for TrueType/OpenType font files	フォント
+Spreadsheet	QuickLook	Preview kind label for CSV/TSV tabular files	スプレッドシート
+rows	QuickLook	Plural row count unit for tables	行
+frames	QuickLook	Plural frame count unit for animated images	フレーム
+glyphs	QuickLook	Plural glyph count unit for fonts	グリフ

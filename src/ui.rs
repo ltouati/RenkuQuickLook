@@ -20,6 +20,7 @@ use renku_kit::{
     renku_badge, renku_button, renku_group_frame, renku_keycap, renku_separator,
     renku_vertical_scrollbar, tint_color,
 };
+use renku_quicklook::animated::frame_index_for_elapsed;
 use renku_quicklook::bridge::{
     DecodedImage, TrackerIpcEvent, TrackerIpcGuard, TrackerSelectionEchoFilter, select_in_tracker,
     wait_for_tracker_ipc,
@@ -115,10 +116,15 @@ impl<V: Clone> BoundedImageCache<V> {
 }
 
 /// Request continuous VSync animation frames only while actively playing
-/// audio/video or displaying the loading indicator; static previews render
-/// purely on demand at 0% idle CPU.
-fn should_request_animation_frame(is_media: bool, is_playing: bool, show_loading: bool) -> bool {
-    (is_media && is_playing) || show_loading
+/// audio/video, stepping animated GIF/WebP frames, or displaying the loading
+/// indicator; static previews render purely on demand at 0% idle CPU.
+fn should_request_animation_frame(
+    is_media: bool,
+    is_playing: bool,
+    is_animated: bool,
+    show_loading: bool,
+) -> bool {
+    (is_media && is_playing) || is_animated || show_loading
 }
 
 struct PreviewLoadRequest {
@@ -187,6 +193,9 @@ fn execute_preview_load(
     let predecoded_image = doc.as_ref().and_then(|d| {
         let decoded: &DecodedImage = match &d.body {
             PreviewBody::Image { image, .. } => image.as_ref(),
+            PreviewBody::AnimatedImage { frames, .. } => frames.first()?.as_ref(),
+            PreviewBody::Svg { image, .. } => image.as_ref(),
+            PreviewBody::Font { specimen, .. } => specimen.as_ref(),
             PreviewBody::Pdf {
                 rendered: Some(img),
                 ..
@@ -324,7 +333,9 @@ pub struct QuickLookView {
     ipc: TrackerIpcGuard,
     echo_filter: TrackerSelectionEchoFilter,
     applied_title: String,
-    show_markdown_source: bool,
+    show_source: bool,
+    anim_started_at: Instant,
+    anim_frame_idx: usize,
     auto_play_media: bool,
     media_session: Option<MediaSession>,
     media_controls: MediaControlsState,
@@ -350,7 +361,13 @@ impl QuickLookView {
             if this.theme.is_dark() != was_dark
                 && matches!(
                     this.document.as_ref().map(|d| &d.body),
-                    Some(PreviewBody::Text { .. } | PreviewBody::Markdown { .. })
+                    Some(
+                        PreviewBody::Text { .. }
+                            | PreviewBody::Markdown { .. }
+                            | PreviewBody::Svg { .. }
+                            | PreviewBody::Font { .. }
+                            | PreviewBody::Table { .. }
+                    )
                 )
             {
                 let cur = this.siblings.current_path().to_path_buf();
@@ -445,7 +462,9 @@ impl QuickLookView {
             ipc,
             echo_filter: TrackerSelectionEchoFilter::default(),
             applied_title: String::new(),
-            show_markdown_source: false,
+            show_source: false,
+            anim_started_at: Instant::now(),
+            anim_frame_idx: 0,
             auto_play_media,
             media_session: None,
             media_controls: MediaControlsState::new(0),
@@ -465,7 +484,7 @@ impl QuickLookView {
         self.media_session = None;
         self.pdf_page = page;
         self.scrollbar.offset = 0;
-        self.show_markdown_source = false;
+        self.show_source = false;
 
         let req = PreviewLoadRequest {
             path: path.to_path_buf(),
@@ -525,9 +544,27 @@ impl QuickLookView {
         }
 
         let doc = payload.document;
+        self.anim_started_at = Instant::now();
+        self.anim_frame_idx = 0;
+        // Release any uncached active animated frame handle before replacing.
+        if self.document.as_deref().is_some_and(PreviewDocument::is_animated)
+            && let Some(old_anim) = self.rendered_image.take()
+        {
+            self.stale_images.push(old_anim);
+        }
         self.rendered_image = doc.as_ref().and_then(|d| {
+            if let PreviewBody::AnimatedImage { frames, .. } = &d.body {
+                // Animated frames are NOT placed in the persistent 3-slot GPU cache
+                // so cycling frames reclaims the atlas slot on every step.
+                return payload
+                    .predecoded_image
+                    .clone()
+                    .or_else(|| frames.first().and_then(|f| decoded_to_render_image(f)));
+            }
             let (decoded, cache_page): (&DecodedImage, usize) = match &d.body {
                 PreviewBody::Image { image, .. } => (image.as_ref(), 0),
+                PreviewBody::Svg { image, .. } => (image.as_ref(), 0),
+                PreviewBody::Font { specimen, .. } => (specimen.as_ref(), usize::from(self.theme.is_dark())),
                 PreviewBody::Pdf {
                     page: clamped_page,
                     rendered: Some(img),
@@ -571,6 +608,28 @@ impl QuickLookView {
         }
         let _ = payload.path;
         self.document = doc.map(Arc::new);
+    }
+
+    fn advance_animated_image(&mut self) {
+        let Some(doc) = self.document.as_deref() else {
+            return;
+        };
+        let PreviewBody::AnimatedImage { frames, delays_ms, .. } = &doc.body else {
+            return;
+        };
+        if frames.len() <= 1 {
+            return;
+        }
+        let elapsed_ms = self.anim_started_at.elapsed().as_millis() as u64;
+        let next_idx = frame_index_for_elapsed(delays_ms, elapsed_ms).min(frames.len() - 1);
+        if next_idx != self.anim_frame_idx
+            && let Some(next_handle) = decoded_to_render_image(&frames[next_idx])
+        {
+            if let Some(prev) = self.rendered_image.replace(next_handle) {
+                self.stale_images.push(prev);
+            }
+            self.anim_frame_idx = next_idx;
+        }
     }
 
     fn poll_media_playback(&mut self) {
@@ -1340,6 +1399,150 @@ impl QuickLookView {
         col
     }
 
+    fn render_table_document(
+        &mut self,
+        headers: &[String],
+        rows: &[Vec<String>],
+        numeric_cols: &[bool],
+        truncated: bool,
+        vp_h: f32,
+    ) -> gpui::Div {
+        let m = self.theme.metrics();
+        let is_dark = self.theme.is_dark();
+        let row_h = (m.plain_font + 12.0).max(24.0);
+        let hdr_h = (m.plain_font + 14.0).max(26.0);
+        let visible = ((vp_h - hdr_h - 16.0) / row_h).floor().max(1.0) as usize;
+        self.scrollbar.update_bounds(rows.len(), visible);
+
+        let start = self.scrollbar.offset.min(rows.len());
+        let end = (start + self.scrollbar.visible_items).min(rows.len());
+        let hdr_bg = if is_dark { 0x2c3039 } else { 0xeceff4 };
+        let zebra_bg = if is_dark { 0x23262d } else { 0xf7f9fb };
+        let grid_line = if is_dark { 0x383d47 } else { 0xd8dce2 };
+        let muted_fg = tint_color(self.theme.doc_text, 0.58);
+
+        let mut hdr_row = div()
+            .w_full()
+            .h(px(hdr_h))
+            .flex_shrink_0()
+            .bg(rgb(hdr_bg))
+            .border_b_1()
+            .border_color(rgb(grid_line))
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(
+                div()
+                    .w(px(40.0))
+                    .h_full()
+                    .px(px(6.0))
+                    .flex_shrink_0()
+                    .border_r_1()
+                    .border_color(rgb(grid_line))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .text_size(px(m.sub_font))
+                    .text_color(rgb(muted_fg))
+                    .child("#"),
+            );
+        for (c_idx, h_text) in headers.iter().enumerate() {
+            let is_num = numeric_cols.get(c_idx).copied().unwrap_or(false);
+            let mut cell = div()
+                .flex_1()
+                .min_w(px(60.0))
+                .h_full()
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_size(px(m.plain_font))
+                .text_color(rgb(self.theme.doc_text));
+            if is_num {
+                cell = cell.justify_end();
+            }
+            if c_idx + 1 < headers.len() {
+                cell = cell.border_r_1().border_color(rgb(grid_line));
+            }
+            hdr_row = hdr_row.child(cell.child(h_text.clone()));
+        }
+
+        let mut col = div()
+            .size_full()
+            .bg(rgb(self.theme.doc_bg))
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(hdr_row);
+
+        for (offset_idx, r) in rows[start..end].iter().enumerate() {
+            let row_num = start + offset_idx + 1;
+            let mut row_div = div()
+                .w_full()
+                .h(px(row_h))
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(rgb(grid_line))
+                .flex()
+                .flex_row()
+                .items_center();
+            if offset_idx % 2 == 1 {
+                row_div = row_div.bg(rgb(zebra_bg));
+            }
+            row_div = row_div.child(
+                div()
+                    .w(px(40.0))
+                    .h_full()
+                    .px(px(6.0))
+                    .flex_shrink_0()
+                    .border_r_1()
+                    .border_color(rgb(grid_line))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .text_size(px(m.sub_font))
+                    .text_color(rgb(muted_fg))
+                    .child(format!("{row_num}")),
+            );
+            for (c_idx, val) in r.iter().enumerate() {
+                let is_num = numeric_cols.get(c_idx).copied().unwrap_or(false);
+                let mut cell = div()
+                    .flex_1()
+                    .min_w(px(60.0))
+                    .h_full()
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(m.plain_font))
+                    .text_color(rgb(self.theme.doc_text));
+                if is_num {
+                    cell = cell.justify_end();
+                }
+                if c_idx + 1 < r.len() {
+                    cell = cell.border_r_1().border_color(rgb(grid_line));
+                }
+                row_div = row_div.child(cell.child(val.clone()));
+            }
+            col = col.child(row_div);
+        }
+
+        if truncated && end >= rows.len() {
+            col = col.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .text_size(px(m.sub_font))
+                    .text_color(rgb(muted_fg))
+                    .child(self.catalog.tr("Truncated at 64 KiB preview limit").to_string()),
+            );
+        }
+        col
+    }
+
     fn render_zoomable_sheet(
         &mut self,
         img_dims: (u32, u32),
@@ -1578,6 +1781,87 @@ impl QuickLookView {
                         .child(self.catalog.tr("Unable to preview file").to_string())
                 }
             }
+            PreviewBody::AnimatedImage { frames, .. } => {
+                if let (Some(frame), Some(handle)) = (
+                    frames.get(self.anim_frame_idx).or_else(|| frames.first()),
+                    self.rendered_image.clone(),
+                ) {
+                    self.render_zoomable_sheet(
+                        (frame.width, frame.height),
+                        handle,
+                        self.theme.doc_bg,
+                        (vp_w, vp_h),
+                    )
+                } else {
+                    self.scrollbar.update_bounds(0, 1);
+                    div()
+                        .size_full()
+                        .bg(rgb(mat_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(self.catalog.tr("Unable to preview file").to_string())
+                }
+            }
+            PreviewBody::Svg {
+                image,
+                source_lines,
+                truncated,
+                ..
+            } => {
+                if self.show_source && !source_lines.is_empty() {
+                    self.render_code_lines(source_lines, *truncated, vp_h)
+                } else if let Some(handle) = self.rendered_image.clone() {
+                    self.render_zoomable_sheet(
+                        (image.width, image.height),
+                        handle,
+                        self.theme.doc_bg,
+                        (vp_w, vp_h),
+                    )
+                } else {
+                    self.scrollbar.update_bounds(0, 1);
+                    div()
+                        .size_full()
+                        .bg(rgb(mat_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(self.catalog.tr("Unable to preview file").to_string())
+                }
+            }
+            PreviewBody::Font { specimen, .. } => {
+                if let Some(handle) = self.rendered_image.clone() {
+                    self.render_zoomable_sheet(
+                        (specimen.width, specimen.height),
+                        handle,
+                        self.theme.doc_bg,
+                        (vp_w, vp_h),
+                    )
+                } else {
+                    self.scrollbar.update_bounds(0, 1);
+                    div()
+                        .size_full()
+                        .bg(rgb(mat_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(self.catalog.tr("Unable to preview file").to_string())
+                }
+            }
+            PreviewBody::Table {
+                headers,
+                rows,
+                numeric_cols,
+                truncated,
+                source_lines,
+                ..
+            } => {
+                if self.show_source {
+                    self.render_code_lines(source_lines, *truncated, vp_h)
+                } else {
+                    self.render_table_document(headers, rows, numeric_cols, *truncated, vp_h)
+                }
+            }
             PreviewBody::Pdf {
                 page,
                 total_pages,
@@ -1661,7 +1945,7 @@ impl QuickLookView {
                 truncated,
                 ..
             } => {
-                if self.show_markdown_source {
+                if self.show_source {
                     self.render_code_lines(source_lines, *truncated, vp_h)
                 } else {
                     self.render_markdown_document(blocks, *truncated, vp_h)
@@ -2039,6 +2323,7 @@ impl Render for QuickLookView {
         }
         self.poll_tracker_ipc(cx);
         self.poll_media_playback();
+        self.advance_animated_image();
         for old in self.stale_images.drain(..) {
             let _ = window.drop_image(old);
         }
@@ -2048,9 +2333,15 @@ impl Render for QuickLookView {
             .loading
             .as_ref()
             .is_some_and(|l| l.is_indicator_visible(has_existing_doc));
+        let is_animated_active = !show_loading
+            && self
+                .document
+                .as_deref()
+                .is_some_and(PreviewDocument::is_animated);
         if should_request_animation_frame(
             self.is_media_document() && !show_loading,
             self.media_controls.playing,
+            is_animated_active,
             show_loading,
         ) {
             window.request_animation_frame();
@@ -2092,26 +2383,20 @@ impl Render for QuickLookView {
         } else {
             self.document
                 .as_ref()
-                .map(|d| {
-                    d.toolbar_subtitle(
-                        self.catalog.tr("Page"),
-                        self.catalog.tr("of"),
-                        self.catalog.tr("items"),
-                        self.catalog.tr("lines"),
-                    )
-                })
+                .map(|d| d.toolbar_subtitle(&self.catalog))
                 .unwrap_or_else(|| self.catalog.tr("No file selected").to_string())
         };
+        let has_source_toggle = !show_loading
+            && self
+                .document
+                .as_deref()
+                .is_some_and(PreviewDocument::has_source_toggle);
         let is_zoomable = !show_loading
+            && !self.show_source
             && self
                 .document
                 .as_deref()
                 .is_some_and(PreviewDocument::is_image_or_pdf);
-        let is_markdown = !show_loading
-            && matches!(
-                self.document.as_ref().map(|d| &d.body),
-                Some(PreviewBody::Markdown { .. })
-            );
         let has_multi_page = loading_same_pdf_pages.is_some()
             || (!show_loading
                 && matches!(
@@ -2145,8 +2430,8 @@ impl Render for QuickLookView {
         };
 
         let mut right_controls = div().flex().flex_row().items_center().gap(px(6.0));
-        if is_markdown {
-            let toggle_label = if self.show_markdown_source {
+        if has_source_toggle {
+            let toggle_label = if self.show_source {
                 self.catalog.tr("Preview").to_string()
             } else {
                 self.catalog.tr("Source").to_string()
@@ -2156,7 +2441,7 @@ impl Render for QuickLookView {
                 toggle_label,
                 ButtonStyle::Compact,
                 cx.listener(|this, _ev, _win, cx| {
-                    this.show_markdown_source = !this.show_markdown_source;
+                    this.show_source = !this.show_source;
                     this.scrollbar.offset = 0;
                     cx.notify();
                 }),
@@ -2435,12 +2720,13 @@ mod tests {
     }
 
     #[test]
-    fn animation_frame_policy_only_ticks_during_active_media_playback_or_loading() {
-        assert!(!should_request_animation_frame(false, false, false));
-        assert!(!should_request_animation_frame(false, true, false));
-        assert!(!should_request_animation_frame(true, false, false));
-        assert!(should_request_animation_frame(true, true, false));
-        assert!(should_request_animation_frame(false, false, true));
-        assert!(should_request_animation_frame(true, false, true));
+    fn animation_frame_policy_only_ticks_during_active_media_animation_or_loading() {
+        assert!(!should_request_animation_frame(false, false, false, false));
+        assert!(!should_request_animation_frame(false, true, false, false));
+        assert!(!should_request_animation_frame(true, false, false, false));
+        assert!(should_request_animation_frame(true, true, false, false));
+        assert!(should_request_animation_frame(false, false, true, false));
+        assert!(should_request_animation_frame(false, false, false, true));
+        assert!(should_request_animation_frame(true, false, false, true));
     }
 }

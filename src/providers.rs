@@ -8,12 +8,17 @@
 //! - `MediaProvider` (MP4/WAV header metadata inspection + MediaPlayer action)
 //! - `FolderAndMetadataProvider` (bounded 500-entry directory summary + BFS attrs)
 
+use crate::animated;
 use crate::bridge::{self, DecodedImage, MAX_PREVIEW_IMAGE_DIM, rgba_to_bgra_in_place};
+use crate::font_preview;
 use crate::format::{format_iec_bytes, format_modified_utc};
+use crate::i18n::Catalog;
 use crate::markdown::{MarkdownBlock, parse_markdown};
 use crate::media::{MediaKind, extract_embedded_cover_art, format_short_duration};
 use crate::pdf::{MAX_PDF_RENDER_DIM, PdfRenderOutcome, PdfRenderer};
+use crate::svg::{self, MAX_SVG_RENDER_DIM};
 use crate::syntax::{HighlightSpan, highlight_document, is_known_code_file};
+use crate::table;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
@@ -37,6 +42,35 @@ pub enum PreviewBody {
     Image {
         image: Arc<DecodedImage>,
         original_dims: Option<(u32, u32)>,
+    },
+    AnimatedImage {
+        frames: Vec<Arc<DecodedImage>>,
+        delays_ms: Vec<u32>,
+        original_dims: (u32, u32),
+    },
+    Svg {
+        image: Arc<DecodedImage>,
+        original_dims: (u32, u32),
+        source_lines: Vec<Vec<HighlightSpan>>,
+        truncated: bool,
+        total_lines: usize,
+    },
+    Font {
+        family: String,
+        style: String,
+        glyph_count: u16,
+        specimen: Arc<DecodedImage>,
+        details: Vec<(String, String)>,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+        numeric_cols: Vec<bool>,
+        total_rows: usize,
+        total_cols: usize,
+        truncated: bool,
+        source_lines: Vec<Vec<HighlightSpan>>,
+        total_lines: usize,
     },
     Pdf {
         page: usize,
@@ -93,7 +127,14 @@ pub struct PreviewDocument {
 
 impl PreviewDocument {
     /// Toolbar subtitle (e.g. `Page 1 of 12 · 2.4 MiB`, `1920 × 1080 · 1.2 MiB`, `42 lines · 2.0 KiB`).
-    pub fn toolbar_subtitle(&self, tr_page: &str, tr_of: &str, tr_items: &str, tr_lines: &str) -> String {
+    pub fn toolbar_subtitle(&self, catalog: &Catalog) -> String {
+        let tr_page = catalog.tr("Page");
+        let tr_of = catalog.tr("of");
+        let tr_items = catalog.tr("items");
+        let tr_lines = catalog.tr("lines");
+        let tr_rows = catalog.tr("rows");
+        let tr_frames = catalog.tr("frames");
+        let tr_glyphs = catalog.tr("glyphs");
         match &self.body {
             PreviewBody::Pdf { page, total_pages, .. } => {
                 format!("{tr_page} {} {tr_of} {} · {}", page + 1, (*total_pages).max(1), self.size_label)
@@ -101,6 +142,20 @@ impl PreviewDocument {
             PreviewBody::Image { image, original_dims } => {
                 let (w, h) = original_dims.unwrap_or((image.width, image.height));
                 format!("{w} × {h} · {}", self.size_label)
+            }
+            PreviewBody::AnimatedImage { frames, original_dims, .. } => {
+                let (w, h) = *original_dims;
+                format!("{w} × {h} · {} {tr_frames} · {}", frames.len(), self.size_label)
+            }
+            PreviewBody::Svg { original_dims, .. } => {
+                let (w, h) = *original_dims;
+                format!("{w} × {h} · {}", self.size_label)
+            }
+            PreviewBody::Font { family, style, glyph_count, .. } => {
+                format!("{family} {style} · {glyph_count} {tr_glyphs} · {}", self.size_label)
+            }
+            PreviewBody::Table { total_rows, total_cols, .. } => {
+                format!("{total_rows} {tr_rows} × {total_cols} · {}", self.size_label)
             }
             PreviewBody::Text { total_lines, .. }
             | PreviewBody::Markdown { total_lines, .. } => {
@@ -135,8 +190,27 @@ impl PreviewDocument {
         matches!(self.body, PreviewBody::Media { .. })
     }
 
+    pub fn is_animated(&self) -> bool {
+        matches!(self.body, PreviewBody::AnimatedImage { .. })
+    }
+
     pub fn is_image_or_pdf(&self) -> bool {
-        matches!(self.body, PreviewBody::Image { .. } | PreviewBody::Pdf { .. })
+        matches!(
+            self.body,
+            PreviewBody::Image { .. }
+                | PreviewBody::AnimatedImage { .. }
+                | PreviewBody::Svg { .. }
+                | PreviewBody::Font { .. }
+                | PreviewBody::Pdf { .. }
+        )
+    }
+
+    pub fn has_source_toggle(&self) -> bool {
+        match &self.body {
+            PreviewBody::Markdown { .. } | PreviewBody::Table { .. } => true,
+            PreviewBody::Svg { source_lines, .. } => !source_lines.is_empty(),
+            _ => false,
+        }
     }
 }
 
@@ -216,9 +290,14 @@ fn infer_mime(is_dir: bool, ext: &str) -> String {
         "jxl" => "image/jxl",
         "heic" | "heif" | "hif" => "image/heic",
         "tif" | "tiff" => "image/tiff",
+        "svg" | "svgz" => "image/svg+xml",
         "hvif" => "image/x-hvif",
         "raw" | "dng" | "cr2" | "nef" | "arw" => "image/x-raw",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
         "pdf" => "application/pdf",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
         "md" | "markdown" => "text/markdown",
         "rs" => "text/x-rust",
         "c" | "h" | "cpp" | "cc" | "hpp" => "text/x-c++src",
@@ -241,7 +320,80 @@ fn infer_mime(is_dir: bool, ext: &str) -> String {
     .to_string()
 }
 
-/// 1. Image provider (`BTranslationRoster` on RenkuOS + pure-Rust `heif-oxide` & `image` fallbacks).
+/// 0. SVG / SVGZ vector graphics provider powered by pure-Rust `resvg`, with XML source toggle.
+pub struct SvgProvider;
+
+impl SvgProvider {
+    fn is_svg(meta: &FileSummary) -> bool {
+        matches!(meta.ext.as_str(), "svg" | "svgz")
+            || meta.mime_type.eq_ignore_ascii_case("image/svg+xml")
+    }
+}
+
+impl QuickLookProvider for SvgProvider {
+    fn load(
+        &self,
+        path: &Path,
+        meta: &FileSummary,
+        opts: PreviewOptions,
+        cancel: &AtomicBool,
+    ) -> Option<PreviewDocument> {
+        if meta.is_dir || !Self::is_svg(meta) || cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let (decoded, original_dims) = svg::render_svg_file(path, meta.size_bytes, MAX_SVG_RENDER_DIM)?;
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+
+        // Plain `.svg` gets a bounded XML Source toggle; compressed `.svgz` stays visual-only.
+        let (source_lines, truncated, total_lines) = if meta.ext != "svgz" {
+            if let Ok(mut f) = File::open(path) {
+                let mut raw = Vec::new();
+                let _ = f.by_ref().take((MAX_TEXT_PREVIEW_BYTES + 1) as u64).read_to_end(&mut raw);
+                let trunc = raw.len() > MAX_TEXT_PREVIEW_BYTES;
+                if trunc {
+                    raw.truncate(MAX_TEXT_PREVIEW_BYTES);
+                }
+                if !raw.iter().take(256).any(|&b| b == 0) {
+                    let text = String::from_utf8_lossy(&raw);
+                    let hl = highlight_document(path, &text, MAX_TEXT_PREVIEW_LINES, opts.dark_mode);
+                    (hl.lines, trunc || hl.total_lines > MAX_TEXT_PREVIEW_LINES, hl.total_lines)
+                } else {
+                    (Vec::new(), false, 0)
+                }
+            } else {
+                (Vec::new(), false, 0)
+            }
+        } else {
+            (Vec::new(), false, 0)
+        };
+
+        Some(PreviewDocument {
+            path: path.to_path_buf(),
+            file_name: meta.file_name.clone(),
+            kind_key: "Vector Graphic",
+            format_label: if meta.ext == "svgz" {
+                "SVGZ".to_string()
+            } else {
+                "SVG".to_string()
+            },
+            size_bytes: meta.size_bytes,
+            size_label: meta.size_label.clone(),
+            modified_label: meta.modified_label.clone(),
+            mime_type: meta.mime_type.clone(),
+            body: PreviewBody::Svg {
+                image: Arc::new(decoded),
+                original_dims,
+                source_lines,
+                truncated,
+                total_lines,
+            },
+        })
+    }
+}
+
+/// 1. Image provider (`BTranslationRoster` on RenkuOS + animated GIF/WebP + pure-Rust `heif-oxide` & `image` fallbacks).
 pub struct ImageProvider;
 
 impl ImageProvider {
@@ -336,6 +488,27 @@ impl QuickLookProvider for ImageProvider {
         cancel: &AtomicBool,
     ) -> Option<PreviewDocument> {
         if meta.is_dir || !Self::is_image_candidate(meta) || cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        // Multi-frame GIF / animated WebP decodes directly into an animated frame sequence.
+        if let Some(seq) = animated::decode_animated_image(path, &meta.ext, meta.size_bytes, cancel) {
+            return Some(PreviewDocument {
+                path: path.to_path_buf(),
+                file_name: meta.file_name.clone(),
+                kind_key: "Image",
+                format_label: seq.format_label,
+                size_bytes: meta.size_bytes,
+                size_label: meta.size_label.clone(),
+                modified_label: meta.modified_label.clone(),
+                mime_type: meta.mime_type.clone(),
+                body: PreviewBody::AnimatedImage {
+                    frames: seq.frames,
+                    delays_ms: seq.delays_ms,
+                    original_dims: seq.original_dims,
+                },
+            });
+        }
+        if cancel.load(Ordering::Acquire) {
             return None;
         }
         let (decoded, orig_dims) =
@@ -598,7 +771,126 @@ impl QuickLookProvider for PdfProvider {
     }
 }
 
-/// 3. Media provider (Audio / Video live playback via Haiku Media Kit + metadata & artwork).
+/// 3. Font specimen provider (`.ttf` / `.otf`) powered by `ttf-parser` & `fontdue`.
+pub struct FontProvider;
+
+impl FontProvider {
+    fn is_font(meta: &FileSummary) -> bool {
+        matches!(meta.ext.as_str(), "ttf" | "otf")
+            || meta.mime_type.starts_with("font/")
+            || meta.mime_type.eq_ignore_ascii_case("application/x-font-ttf")
+            || meta.mime_type.eq_ignore_ascii_case("application/x-font-otf")
+    }
+}
+
+impl QuickLookProvider for FontProvider {
+    fn load(
+        &self,
+        path: &Path,
+        meta: &FileSummary,
+        opts: PreviewOptions,
+        cancel: &AtomicBool,
+    ) -> Option<PreviewDocument> {
+        if meta.is_dir || !Self::is_font(meta) || cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let specimen = font_preview::render_font_file(path, meta.size_bytes, opts.dark_mode)?;
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let fmt = if meta.ext == "otf" {
+            "OpenType".to_string()
+        } else {
+            "TrueType".to_string()
+        };
+        Some(PreviewDocument {
+            path: path.to_path_buf(),
+            file_name: meta.file_name.clone(),
+            kind_key: "Font",
+            format_label: fmt,
+            size_bytes: meta.size_bytes,
+            size_label: meta.size_label.clone(),
+            modified_label: meta.modified_label.clone(),
+            mime_type: meta.mime_type.clone(),
+            body: PreviewBody::Font {
+                family: specimen.family,
+                style: specimen.style,
+                glyph_count: specimen.glyph_count,
+                specimen: Arc::new(specimen.image),
+                details: specimen.details,
+            },
+        })
+    }
+}
+
+/// 4. CSV / TSV tabular preview provider with Source view toggle.
+pub struct TableProvider;
+
+impl TableProvider {
+    fn is_table(meta: &FileSummary) -> bool {
+        matches!(meta.ext.as_str(), "csv" | "tsv")
+            || matches!(
+                meta.mime_type.as_str(),
+                "text/csv" | "text/tab-separated-values"
+            )
+    }
+}
+
+impl QuickLookProvider for TableProvider {
+    fn load(
+        &self,
+        path: &Path,
+        meta: &FileSummary,
+        opts: PreviewOptions,
+        cancel: &AtomicBool,
+    ) -> Option<PreviewDocument> {
+        if meta.is_dir || !Self::is_table(meta) || cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut file = File::open(path).ok()?;
+        let mut raw = Vec::with_capacity((meta.size_bytes as usize).min(MAX_TEXT_PREVIEW_BYTES + 1));
+        file.by_ref()
+            .take((MAX_TEXT_PREVIEW_BYTES + 1) as u64)
+            .read_to_end(&mut raw)
+            .ok()?;
+        if raw.iter().take(4096).any(|&b| b == 0) || cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let bytes_truncated = raw.len() > MAX_TEXT_PREVIEW_BYTES;
+        if bytes_truncated {
+            raw.truncate(MAX_TEXT_PREVIEW_BYTES);
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let force_tab = meta.ext == "tsv" || meta.mime_type == "text/tab-separated-values";
+        let parsed = table::parse_delimited_table(&text, force_tab)?;
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        let hl = highlight_document(path, &text, MAX_TEXT_PREVIEW_LINES, opts.dark_mode);
+        Some(PreviewDocument {
+            path: path.to_path_buf(),
+            file_name: meta.file_name.clone(),
+            kind_key: "Spreadsheet",
+            format_label: parsed.delimiter_label.to_string(),
+            size_bytes: meta.size_bytes,
+            size_label: meta.size_label.clone(),
+            modified_label: meta.modified_label.clone(),
+            mime_type: meta.mime_type.clone(),
+            body: PreviewBody::Table {
+                headers: parsed.headers,
+                rows: parsed.rows,
+                numeric_cols: parsed.numeric_cols,
+                total_rows: parsed.total_rows,
+                total_cols: parsed.total_cols,
+                truncated: parsed.truncated || bytes_truncated,
+                source_lines: hl.lines,
+                total_lines: hl.total_lines,
+            },
+        })
+    }
+}
+
+/// Media provider (Audio / Video live playback via Haiku Media Kit + metadata & artwork).
 pub struct MediaProvider;
 
 impl MediaProvider {
@@ -925,9 +1217,12 @@ impl QuickLookEngine {
     pub fn default_renku() -> Self {
         Self {
             providers: vec![
+                Box::new(SvgProvider),
                 Box::new(ImageProvider),
                 Box::new(PdfProvider::new()),
+                Box::new(FontProvider),
                 Box::new(MediaProvider),
+                Box::new(TableProvider),
                 Box::new(TextMarkdownProvider),
                 Box::new(FolderAndMetadataProvider),
             ],
@@ -1308,6 +1603,74 @@ mod tests {
             }
             other => panic!("expected Pdf preview, got {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_dispatches_svg_csv_and_animated_gif_to_dedicated_providers() {
+        use image::codecs::gif::{GifEncoder, Repeat};
+        use image::{Delay, Frame, Rgba, RgbaImage};
+        use std::io::Cursor;
+
+        let dir = std::env::temp_dir().join("renku_ql_m1_providers_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let engine = QuickLookEngine::default_renku();
+        let cancel = AtomicBool::new(false);
+
+        let svg_path = dir.join("badge.svg");
+        std::fs::write(
+            &svg_path,
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60" fill="#336698"/></svg>"##,
+        )
+        .unwrap();
+        let svg_doc = engine.load_preview(&svg_path, 0, &cancel).expect("svg");
+        assert!(matches!(svg_doc.body, PreviewBody::Svg { .. }));
+        assert!(svg_doc.has_source_toggle());
+
+        let csv_path = dir.join("metrics.csv");
+        std::fs::write(&csv_path, "Subsystem,FPS,CPU\nCompositor,60,0.7\nQuickLook,60,0.0\n").unwrap();
+        let csv_doc = engine.load_preview(&csv_path, 0, &cancel).expect("csv");
+        match &csv_doc.body {
+            PreviewBody::Table {
+                headers,
+                rows,
+                numeric_cols,
+                ..
+            } => {
+                assert_eq!(headers, &["Subsystem", "FPS", "CPU"]);
+                assert_eq!(rows.len(), 2);
+                assert_eq!(numeric_cols, &[false, true, true]);
+            }
+            other => panic!("expected Table, got {other:?}"),
+        }
+
+        let gif_path = dir.join("spin.gif");
+        let mut gbuf = Cursor::new(Vec::new());
+        {
+            let mut enc = GifEncoder::new(&mut gbuf);
+            enc.set_repeat(Repeat::Infinite).unwrap();
+            enc.encode_frames([
+                Frame::from_parts(
+                    RgbaImage::from_pixel(8, 8, Rgba([255, 0, 0, 255])),
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(60, 1),
+                ),
+                Frame::from_parts(
+                    RgbaImage::from_pixel(8, 8, Rgba([0, 255, 0, 255])),
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(60, 1),
+                ),
+            ])
+            .unwrap();
+        }
+        std::fs::write(&gif_path, gbuf.into_inner()).unwrap();
+        let gif_doc = engine.load_preview(&gif_path, 0, &cancel).expect("gif");
+        assert!(gif_doc.is_animated());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

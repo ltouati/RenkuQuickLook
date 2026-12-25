@@ -58,6 +58,39 @@ fn run_inspect(paths: &[PathBuf]) {
                             ),
                         )
                     }
+                    PreviewBody::AnimatedImage { frames, original_dims, .. } => (
+                        "ANIM",
+                        format!(
+                            "{} frames, orig {}x{}, frame0={}x{}",
+                            frames.len(),
+                            original_dims.0,
+                            original_dims.1,
+                            frames[0].width,
+                            frames[0].height
+                        ),
+                    ),
+                    PreviewBody::Svg { image, original_dims, source_lines, .. } => (
+                        "SVG",
+                        format!(
+                            "{}x{} (orig {}x{}, src_lines={})",
+                            image.width,
+                            image.height,
+                            original_dims.0,
+                            original_dims.1,
+                            source_lines.len()
+                        ),
+                    ),
+                    PreviewBody::Font { family, style, glyph_count, specimen, .. } => (
+                        "FONT",
+                        format!(
+                            "{family} {style}, glyphs={glyph_count}, specimen={}x{}",
+                            specimen.width, specimen.height
+                        ),
+                    ),
+                    PreviewBody::Table { total_rows, total_cols, truncated, .. } => (
+                        "TABLE",
+                        format!("{total_rows} rows x {total_cols} cols, trunc={truncated}"),
+                    ),
                     PreviewBody::Pdf { page, total_pages, rendered, .. } => (
                         "PDF",
                         match rendered {

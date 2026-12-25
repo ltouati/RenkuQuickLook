@@ -2816,6 +2816,7 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "cc",
+ "fontdue",
  "gpui",
  "gpui-renku",
  "hayro",
@@ -2824,8 +2825,10 @@ dependencies = [
  "pulldown-cmark",
  "renku-kit",
  "renku-window",
+ "resvg",
  "smallvec",
  "syntect",
+ "ttf-parser",
  "two-face",
 ]
 
