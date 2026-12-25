@@ -13,7 +13,7 @@ Fast `Space`-bar Quick Look file previewer for **RenkuOS Tracker**, built in Rus
 - **Authentic RenkuOS Interface Kit UI (`renku-kit`):**
   - Centered `780×480` native Haiku titled window, `44px` toolbar with HVIF icon, zoom buttons, `BButton::MakeDefault` **Open** button, `BScrollView` + interactive `BScrollBar`, bottom status bar, and live `B_COLORS_UPDATED` Light/Dark theme switching.
 - **Tracker Live IPC (`application/x-vnd.RenkuOS-QuickLook`):**
-  - `B_SINGLE_LAUNCH | B_BACKGROUND_APP` resource flags keep Quick Look out of Deskbar while routing Tracker `Space` (`'qltg'`) toggles, arrow-key selection updates (`'qlup'` / `B_REFS_RECEIVED`), and CLI relaunches (`B_ARGV_RECEIVED`) live through a `BMessageFilter` on `be_app`.
+  - `B_SINGLE_LAUNCH | B_BACKGROUND_APP` resource flags keep Quick Look out of Deskbar while routing Tracker `Space` (`'qltg'`) toggles, arrow-key selection updates (`'qlup'` / `B_REFS_RECEIVED`), and CLI relaunches (`B_ARGV_RECEIVED`) live through a `BMessageFilter` on `be_app`. Stepping with `Up`/`Down` inside Quick Look also syncs and scrolls the selection in the underlying open Tracker window via native Tracker scripting (`B_GET_PROPERTY` `"Folder"` → `B_SET_PROPERTY` `"Selection"` of `"Poses"`).
 - **Full Localization (`.catkeys`):** `en`, `fr`, `de`, `es`, `ja`.
 
 ## Building & Packaging

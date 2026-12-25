@@ -16,7 +16,9 @@ use renku_kit::{
     renku_badge, renku_button, renku_group_frame, renku_keycap, renku_separator,
     renku_vertical_scrollbar, tint_color,
 };
-use renku_quicklook::bridge::{DecodedImage, TrackerIpcEvent, TrackerIpcGuard};
+use renku_quicklook::bridge::{
+    DecodedImage, TrackerIpcEvent, TrackerIpcGuard, TrackerSelectionEchoFilter, select_in_tracker,
+};
 use renku_quicklook::format::{SiblingList, step_zoom};
 use renku_quicklook::i18n::Catalog;
 use renku_quicklook::markdown::{InlineRun, InlineStyle, MarkdownBlock};
@@ -36,6 +38,7 @@ pub struct QuickLookView {
     siblings: SiblingList,
     document: Option<PreviewDocument>,
     rendered_image: Option<Arc<RenderImage>>,
+    stale_images: Vec<Arc<RenderImage>>,
     zoom_percent: u32,
     pdf_page: usize,
     scrollbar: ScrollBarState,
@@ -43,6 +46,7 @@ pub struct QuickLookView {
     focus_handle: FocusHandle,
     cancel_flag: Arc<AtomicBool>,
     ipc: TrackerIpcGuard,
+    echo_filter: TrackerSelectionEchoFilter,
     applied_title: String,
     show_markdown_source: bool,
 }
@@ -83,6 +87,7 @@ impl QuickLookView {
             siblings,
             document: None,
             rendered_image: None,
+            stale_images: Vec::new(),
             zoom_percent: 100,
             pdf_page: initial_page,
             scrollbar: ScrollBarState::new(),
@@ -90,6 +95,7 @@ impl QuickLookView {
             focus_handle: cx.focus_handle(),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             ipc,
+            echo_filter: TrackerSelectionEchoFilter::default(),
             applied_title: String::new(),
             show_markdown_source: false,
         };
@@ -114,6 +120,9 @@ impl QuickLookView {
             },
             &self.cancel_flag,
         );
+        if let Some(old) = self.rendered_image.take() {
+            self.stale_images.push(old);
+        }
         self.rendered_image = doc.as_ref().and_then(|d| match &d.body {
             PreviewBody::Image { image, .. } => decoded_to_render_image(image),
             PreviewBody::Pdf { rendered: Some(img), .. } => decoded_to_render_image(img),
@@ -145,6 +154,8 @@ impl QuickLookView {
         let next = self.siblings.step(delta).to_path_buf();
         self.zoom_percent = 100;
         self.load_path(&next, 0);
+        self.echo_filter.record(&next);
+        let _ = select_in_tracker(&next);
     }
 
     fn step_pdf_page(&mut self, delta: isize) {
@@ -189,6 +200,9 @@ impl QuickLookView {
                     cx.notify();
                 }
                 TrackerIpcEvent::UpdateSelection(p) => {
+                    if self.echo_filter.consume_if_echo(&p) {
+                        continue;
+                    }
                     if p != self.siblings.current_path() {
                         self.siblings = SiblingList::from_path(&p);
                         self.zoom_percent = 100;
@@ -1138,6 +1152,9 @@ impl Render for QuickLookView {
             window.focus(&self.focus_handle, cx);
         }
         self.poll_tracker_ipc(cx);
+        for old in self.stale_images.drain(..) {
+            let _ = window.drop_image(old);
+        }
         self.sync_window_title(window);
         window.request_animation_frame();
 

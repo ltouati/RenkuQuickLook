@@ -52,6 +52,7 @@ mod sys {
             path_cap: u32,
         ) -> i32;
         pub fn renku_ql_ipc_remove();
+        pub fn renku_ql_select_in_tracker(path: *const c_char) -> i32;
     }
 }
 
@@ -219,9 +220,78 @@ impl Drop for TrackerIpcGuard {
     }
 }
 
+/// Selects `path` in an already-open Tracker window showing its parent directory
+/// using native Haiku Tracker scripting (non-blocking, does not open new windows
+/// or steal focus from Quick Look).
+pub fn select_in_tracker(path: &Path) -> bool {
+    #[cfg(target_os = "haiku")]
+    {
+        use std::ffi::CString;
+        let Ok(c_path) = CString::new(path.to_string_lossy().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated string for the duration of the call.
+        unsafe { sys::renku_ql_select_in_tracker(c_path.as_ptr()) == 0 }
+    }
+    #[cfg(not(target_os = "haiku"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Suppresses delayed Tracker `'qlup'` selection echoes triggered by Quick Look's
+/// own `select_in_tracker()` calls (preventing rapid Up/Down stepping from bouncing back).
+#[derive(Default)]
+pub struct TrackerSelectionEchoFilter {
+    pending: std::collections::VecDeque<(PathBuf, std::time::Instant)>,
+}
+
+impl TrackerSelectionEchoFilter {
+    const ECHO_TTL: std::time::Duration = std::time::Duration::from_millis(600);
+    const MAX_PENDING: usize = 16;
+
+    pub fn record(&mut self, path: &Path) {
+        self.record_at(path, std::time::Instant::now());
+    }
+
+    pub fn consume_if_echo(&mut self, path: &Path) -> bool {
+        self.consume_if_echo_at(path, std::time::Instant::now())
+    }
+
+    pub fn record_at(&mut self, path: &Path, now: std::time::Instant) {
+        self.prune(now);
+        if self.pending.len() >= Self::MAX_PENDING {
+            self.pending.pop_front();
+        }
+        self.pending.push_back((path.to_path_buf(), now));
+    }
+
+    pub fn consume_if_echo_at(&mut self, path: &Path, now: std::time::Instant) -> bool {
+        self.prune(now);
+        if let Some(idx) = self.pending.iter().position(|(p, _)| p == path) {
+            self.pending.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn prune(&mut self, now: std::time::Instant) {
+        while let Some((_, ts)) = self.pending.front() {
+            if now.saturating_duration_since(*ts) > Self::ECHO_TTL {
+                self.pending.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn parses_bfs_attribute_lines_cleanly() {
@@ -234,5 +304,31 @@ mod tests {
                 ("META:author".to_string(), "Renku".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn suppresses_rapid_self_echoes_without_blocking_external_or_later_selections() {
+        let mut filter = TrackerSelectionEchoFilter::default();
+        let t0 = Instant::now();
+        let b = Path::new("/boot/home/Desktop/QuickLook Test/02.png");
+        let c = Path::new("/boot/home/Desktop/QuickLook Test/03.gif");
+        let d = Path::new("/boot/home/Desktop/QuickLook Test/04.webp");
+
+        // User rapidly presses Down twice: A -> B -> C
+        filter.record_at(b, t0);
+        filter.record_at(c, t0 + Duration::from_millis(20));
+
+        // Delayed echo for B arrives while Quick Look is already on C -> must be suppressed
+        assert!(filter.consume_if_echo_at(b, t0 + Duration::from_millis(40)));
+        // Echo for C arrives -> suppressed once
+        assert!(filter.consume_if_echo_at(c, t0 + Duration::from_millis(60)));
+        // Genuine external click on D -> never suppressed
+        assert!(!filter.consume_if_echo_at(d, t0 + Duration::from_millis(80)));
+        // Selecting B again manually after echo was consumed -> NOT suppressed
+        assert!(!filter.consume_if_echo_at(b, t0 + Duration::from_millis(100)));
+
+        // Expired echo (after 1s TTL) -> NOT suppressed
+        filter.record_at(d, t0 + Duration::from_secs(1));
+        assert!(!filter.consume_if_echo_at(d, t0 + Duration::from_secs(3)));
     }
 }

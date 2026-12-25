@@ -20,6 +20,7 @@
 #include <Locker.h>
 #include <Message.h>
 #include <MessageFilter.h>
+#include <Messenger.h>
 #include <Node.h>
 #include <NodeInfo.h>
 #include <Path.h>
@@ -343,6 +344,53 @@ renku_ql_ipc_remove(void)
 		sIpcFilter = nullptr;
 		be_app->Unlock();
 	}
+}
+
+int32_t
+renku_ql_select_in_tracker(const char* path)
+{
+	if (be_app == nullptr || path == nullptr || path[0] == '\0')
+		return -1;
+
+	entry_ref fileRef;
+	if (get_ref_for_path(path, &fileRef) != B_OK)
+		return -2;
+
+	BPath filePath(path);
+	BPath parentPath;
+	if (filePath.InitCheck() != B_OK || filePath.GetParent(&parentPath) != B_OK
+		|| parentPath.Path() == nullptr) {
+		return -3;
+	}
+
+	entry_ref dirRef;
+	if (get_ref_for_path(parentPath.Path(), &dirRef) != B_OK)
+		return -4;
+
+	BMessenger tracker("application/x-vnd.Be-TRAK");
+	if (!tracker.IsValid())
+		return -5;
+
+	BMessage getWin(B_GET_PROPERTY);
+	getWin.AddSpecifier("Folder");
+	getWin.AddRef("data", &dirRef);
+
+	BMessage reply;
+	if (tracker.SendMessage(&getWin, &reply, 50000, 50000) != B_OK)
+		return -6;
+
+	BMessenger windowMessenger;
+	if (reply.FindMessenger("window", &windowMessenger) != B_OK
+		|| !windowMessenger.IsValid()) {
+		return -7;
+	}
+
+	BMessage setSel(B_SET_PROPERTY);
+	setSel.AddSpecifier("Selection");
+	setSel.AddSpecifier("Poses");
+	setSel.AddRef("data", &fileRef);
+	return windowMessenger.SendMessage(&setSel, static_cast<BHandler*>(nullptr),
+		50000) == B_OK ? 0 : -8;
 }
 
 } // extern "C"
