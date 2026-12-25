@@ -213,6 +213,40 @@ impl PreviewDocument {
         }
     }
 
+    /// Estimates the heap footprint of this preview document for byte-bounded
+    /// background prefetch caching (counts decoded BGRA buffers accurately).
+    pub fn estimated_memory_bytes(&self) -> usize {
+        const BASE_DOC_OVERHEAD: usize = 8 * 1024;
+        let body_bytes = match &self.body {
+            PreviewBody::Image { image, .. } => image.bgra.len(),
+            PreviewBody::AnimatedImage { frames, .. } => {
+                frames.iter().map(|f| f.bgra.len()).sum()
+            }
+            PreviewBody::Svg { image, source_lines, .. } => {
+                image.bgra.len() + source_lines.len() * 128
+            }
+            PreviewBody::Font { specimen, .. } => specimen.bgra.len(),
+            PreviewBody::Table { rows, source_lines, .. } => {
+                rows.len() * 256 + source_lines.len() * 128
+            }
+            PreviewBody::Pdf { rendered, .. } => {
+                rendered.as_ref().map_or(0, |img| img.bgra.len())
+            }
+            PreviewBody::Text { lines, .. } => lines.len() * 128,
+            PreviewBody::Markdown { blocks, source_lines, .. } => {
+                blocks.len() * 256 + source_lines.len() * 128
+            }
+            PreviewBody::Media { cover_art, .. } => {
+                cover_art.as_ref().map_or(0, |img| img.bgra.len())
+            }
+            PreviewBody::Folder { sample_entries, .. } => sample_entries.len() * 96,
+            PreviewBody::Metadata { details, bfs_attrs } => {
+                (details.len() + bfs_attrs.len()) * 96
+            }
+        };
+        BASE_DOC_OVERHEAD.saturating_add(body_bytes)
+    }
+
     /// Returns the primary decoded image suitable for clipboard image copy, if any.
     pub fn copyable_image(&self, anim_frame_idx: usize) -> Option<&DecodedImage> {
         match &self.body {

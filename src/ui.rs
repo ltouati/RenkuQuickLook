@@ -31,7 +31,8 @@ use renku_quicklook::format::{
 };
 use renku_quicklook::i18n::Catalog;
 use renku_quicklook::loader::{
-    AsyncLoader, LOADING_REVEAL_DELAY, indeterminate_bar_offset, should_reveal_loading_indicator,
+    AsyncLoader, LOADING_REVEAL_DELAY, MAX_PREFETCH_BYTES, PrefetchCache, PrefetchKey,
+    indeterminate_bar_offset, is_prefetch_eligible_path, should_reveal_loading_indicator,
 };
 use renku_quicklook::markdown::{InlineRun, InlineStyle, MarkdownBlock};
 use renku_quicklook::media::{
@@ -137,11 +138,21 @@ struct PreviewLoadRequest {
     opts: PreviewOptions,
     prev_volume: f32,
     prev_muted: bool,
+    is_prefetch: bool,
+}
+
+#[derive(Clone)]
+struct CachedPreview {
+    document: Arc<PreviewDocument>,
+    predecoded_image: Option<Arc<RenderImage>>,
+    page: usize,
+    render_dim: u32,
 }
 
 struct PreviewLoadPayload {
     path: PathBuf,
     page: usize,
+    dark_mode: bool,
     render_dim: u32,
     document: Option<PreviewDocument>,
     predecoded_image: Option<Arc<RenderImage>>,
@@ -183,11 +194,13 @@ fn execute_preview_load(
     cancel: &AtomicBool,
 ) -> PreviewLoadPayload {
     let render_dim = req.opts.render_max_dim.unwrap_or(0);
+    let dark_mode = req.opts.dark_mode;
     let mut doc = engine.load_preview_with_options(&req.path, req.opts, cancel);
     if cancel.load(Ordering::Acquire) {
         return PreviewLoadPayload {
             path: req.path,
             page: req.opts.page,
+            dark_mode,
             render_dim,
             document: None,
             predecoded_image: None,
@@ -217,6 +230,7 @@ fn execute_preview_load(
         return PreviewLoadPayload {
             path: req.path,
             page: req.opts.page,
+            dark_mode,
             render_dim,
             document: None,
             predecoded_image: None,
@@ -232,20 +246,22 @@ fn execute_preview_load(
     let mut media_video_frame = None;
     let mut media_cover_art = None;
 
-    if let Some(PreviewDocument {
-        body:
-            PreviewBody::Media {
-                kind,
-                duration_us,
-                codec_summary,
-                title,
-                artist,
-                cover_art,
-                ..
-            },
-        kind_key,
-        ..
-    }) = doc.as_mut()
+    // Never open Media Kit sessions or touch audio hardware during background prefetch.
+    if !req.is_prefetch
+        && let Some(PreviewDocument {
+            body:
+                PreviewBody::Media {
+                    kind,
+                    duration_us,
+                    codec_summary,
+                    title,
+                    artist,
+                    cover_art,
+                    ..
+                },
+            kind_key,
+            ..
+        }) = doc.as_mut()
     {
         let mut controls = MediaControlsState::new(*duration_us);
         controls.volume = req.prev_volume;
@@ -259,6 +275,7 @@ fn execute_preview_load(
                 return PreviewLoadPayload {
                     path: req.path,
                     page: req.opts.page,
+                    dark_mode,
                     render_dim,
                     document: None,
                     predecoded_image: None,
@@ -312,6 +329,7 @@ fn execute_preview_load(
     PreviewLoadPayload {
         path: req.path,
         page: req.opts.page,
+        dark_mode,
         render_dim,
         document: doc,
         predecoded_image,
@@ -334,6 +352,7 @@ pub struct QuickLookView {
     document: Option<Arc<PreviewDocument>>,
     rendered_image: Option<Arc<RenderImage>>,
     image_cache: BoundedImageCache<Arc<RenderImage>>,
+    prefetch_cache: PrefetchCache<CachedPreview>,
     stale_images: Vec<Arc<RenderImage>>,
     pan_zoom: PanZoomState,
     pdf_rendered_dim: u32,
@@ -400,14 +419,18 @@ impl QuickLookView {
                 execute_preview_load(&worker_engine, req, cancel)
             });
 
-        // Receive completed background decodes on the GPUI foreground task and flip
-        // seamlessly from the loading animation back to the decoded preview.
+        // Receive completed background decodes on the GPUI foreground task:
+        // - Idle prefetches populate `prefetch_cache` silently (0 UI redraws).
+        // - Foreground loads flip seamlessly into the viewport and trigger idle prefetch.
         cx.spawn(async move |this, cx| {
             while let Ok(output) = load_rx.recv().await {
                 let alive = this
                     .update(cx, |view, cx| {
-                        if view.loader.active_generation() == output.generation {
+                        if output.is_prefetch {
+                            view.store_prefetch_payload(output.payload);
+                        } else if view.loader.active_generation() == output.generation {
                             view.apply_load_payload(output.payload);
+                            view.schedule_idle_prefetch();
                             cx.notify();
                         }
                     })
@@ -467,6 +490,7 @@ impl QuickLookView {
             document: None,
             rendered_image: None,
             image_cache: BoundedImageCache::new(MAX_RESIDENT_GPU_IMAGES),
+            prefetch_cache: PrefetchCache::new(MAX_PREFETCH_BYTES),
             stale_images: Vec::new(),
             pan_zoom: PanZoomState::new(),
             pdf_rendered_dim: pdf_target_render_dim(100),
@@ -507,15 +531,29 @@ impl QuickLookView {
         self.show_source = false;
 
         let target_dim = pdf_target_render_dim(self.pan_zoom.zoom_percent);
+        let dark_mode = self.theme.is_dark();
+
+        // Fast path: promote already-prefetched static preview synchronously (< 1 ms,
+        // zero loading flash, zero worker round-trip).
+        if let Some(key) = PrefetchKey::from_path(path, page, dark_mode, target_dim)
+            && let Some(cached) = self.prefetch_cache.get(&key)
+        {
+            self.loader.cancel_current();
+            self.apply_cached_preview(cached);
+            self.schedule_idle_prefetch();
+            return;
+        }
+
         let req = PreviewLoadRequest {
             path: path.to_path_buf(),
             opts: PreviewOptions {
                 page,
-                dark_mode: self.theme.is_dark(),
+                dark_mode,
                 render_max_dim: Some(target_dim),
             },
             prev_volume: self.media_controls.volume,
             prev_muted: self.media_controls.muted,
+            is_prefetch: false,
         };
 
         if !self.async_loading {
@@ -555,6 +593,175 @@ impl QuickLookView {
         .detach();
     }
 
+    fn store_prefetch_payload(&mut self, payload: PreviewLoadPayload) {
+        let Some(doc) = payload.document else {
+            return;
+        };
+        if doc.is_media() {
+            return;
+        }
+        let doc_arc = Arc::new(doc);
+        let effective_page = match &doc_arc.body {
+            PreviewBody::Pdf { page, .. } => *page,
+            _ => payload.page,
+        };
+        let cache_dim = if payload.render_dim > 0 {
+            payload.render_dim
+        } else {
+            pdf_target_render_dim(100)
+        };
+        if let Some(key) = PrefetchKey::from_path(
+            &doc_arc.path,
+            effective_page,
+            payload.dark_mode,
+            cache_dim,
+        ) {
+            let base_mem = doc_arc.estimated_memory_bytes();
+            let mem = if payload.predecoded_image.is_some() {
+                base_mem.saturating_mul(2)
+            } else {
+                base_mem
+            };
+            self.prefetch_cache.insert(
+                key,
+                CachedPreview {
+                    document: doc_arc,
+                    predecoded_image: payload.predecoded_image,
+                    page: effective_page,
+                    render_dim: cache_dim,
+                },
+                mem,
+            );
+        }
+    }
+
+    fn promote_rendered_image(
+        &mut self,
+        d: &PreviewDocument,
+        predecoded: Option<&Arc<RenderImage>>,
+        pdf_cache_dim: u32,
+    ) -> Option<Arc<RenderImage>> {
+        if let PreviewBody::AnimatedImage { frames, .. } = &d.body {
+            // Animated frames are NOT placed in the persistent 3-slot GPU cache
+            // so cycling frames reclaims the atlas slot on every step.
+            return predecoded
+                .cloned()
+                .or_else(|| frames.first().and_then(|f| decoded_to_render_image(f)));
+        }
+        let (decoded, cache_page, cache_dim): (&DecodedImage, usize, u32) = match &d.body {
+            PreviewBody::Image { image, .. } => (image.as_ref(), 0, 0),
+            PreviewBody::Svg { image, .. } => (image.as_ref(), 0, 0),
+            PreviewBody::Font { specimen, .. } => {
+                (specimen.as_ref(), usize::from(self.theme.is_dark()), 0)
+            }
+            PreviewBody::Pdf {
+                page: clamped_page,
+                rendered: Some(img),
+                ..
+            } => (img.as_ref(), *clamped_page, pdf_cache_dim),
+            _ => return None,
+        };
+        let key = RenderImageCacheKey::from_path(&d.path, d.size_bytes, cache_page, cache_dim);
+        if let Some(cached) = self.image_cache.get(&key) {
+            return Some(cached);
+        }
+        let handle = predecoded
+            .cloned()
+            .or_else(|| decoded_to_render_image(decoded))?;
+        if let Some(evicted) = self.image_cache.insert(key, Arc::clone(&handle)) {
+            self.stale_images.push(evicted);
+        }
+        Some(handle)
+    }
+
+    fn apply_cached_preview(&mut self, cached: CachedPreview) {
+        self.loading = None;
+        self.media_session = None;
+        if let Some((old_frame, _, _)) = self.media_video_frame.take() {
+            self.stale_images.push(old_frame);
+        }
+        if let Some(old_art) = self.media_cover_art.take() {
+            self.stale_images.push(old_art);
+        }
+        self.anim_started_at = Instant::now();
+        self.anim_frame_idx = 0;
+        if self.document.as_deref().is_some_and(PreviewDocument::is_animated)
+            && let Some(old_anim) = self.rendered_image.take()
+        {
+            self.stale_images.push(old_anim);
+        }
+
+        self.rendered_image = self.promote_rendered_image(
+            &cached.document,
+            cached.predecoded_image.as_ref(),
+            cached.render_dim,
+        );
+        if let PreviewBody::Pdf { page, .. } = &cached.document.body {
+            self.pdf_page = *page;
+            self.pdf_rendered_dim = cached.render_dim;
+        } else {
+            self.pdf_page = cached.page;
+            self.pdf_rendered_dim = pdf_target_render_dim(100);
+        }
+        self.document = Some(cached.document);
+    }
+
+    fn enqueue_prefetch(&mut self, path: &Path, page: usize, render_dim: u32) {
+        if !self.async_loading || !is_prefetch_eligible_path(path) {
+            return;
+        }
+        let dark_mode = self.theme.is_dark();
+        let Some(key) = PrefetchKey::from_path(path, page, dark_mode, render_dim) else {
+            return;
+        };
+        if self.prefetch_cache.contains(&key) {
+            return;
+        }
+        self.loader.submit_prefetch(PreviewLoadRequest {
+            path: path.to_path_buf(),
+            opts: PreviewOptions {
+                page,
+                dark_mode,
+                render_max_dim: Some(render_dim),
+            },
+            prev_volume: self.media_controls.volume,
+            prev_muted: self.media_controls.muted,
+            is_prefetch: true,
+        });
+    }
+
+    /// Silently queues idle prefetching for the next/previous PDF pages and
+    /// adjacent static sibling files (never touching live audio/video sessions).
+    fn schedule_idle_prefetch(&mut self) {
+        if !self.async_loading {
+            return;
+        }
+        // 1. Multi-page PDF: prioritize page + 1, then page - 1 at current zoom tier.
+        let pdf_neighbors = self.document.as_deref().and_then(|doc| match &doc.body {
+            PreviewBody::Pdf {
+                page, total_pages, ..
+            } if *total_pages > 1 => Some((doc.path.clone(), *page, *total_pages)),
+            _ => None,
+        });
+        if let Some((pdf_path, page, total_pages)) = pdf_neighbors {
+            let dim = pdf_target_render_dim(self.pan_zoom.zoom_percent);
+            if page + 1 < total_pages {
+                self.enqueue_prefetch(&pdf_path, page + 1, dim);
+            }
+            if page > 0 {
+                self.enqueue_prefetch(&pdf_path, page - 1, dim);
+            }
+        }
+        // 2. Adjacent static siblings (+1 then -1) at default resolution.
+        let default_dim = pdf_target_render_dim(100);
+        if let Some(next) = self.siblings.peek_offset(1).map(Path::to_path_buf) {
+            self.enqueue_prefetch(&next, 0, default_dim);
+        }
+        if let Some(prev) = self.siblings.peek_offset(-1).map(Path::to_path_buf) {
+            self.enqueue_prefetch(&prev, 0, default_dim);
+        }
+    }
+
     /// Re-rasterizes the current PDF page at a sharper resolution tier after
     /// zooming in/out, keeping the existing page visible with zero flicker.
     fn reload_pdf_for_zoom(&mut self, target_dim: u32) {
@@ -562,15 +769,23 @@ impl QuickLookView {
             return;
         }
         let path = self.siblings.current_path().to_path_buf();
+        let dark_mode = self.theme.is_dark();
+        if let Some(key) = PrefetchKey::from_path(&path, self.pdf_page, dark_mode, target_dim)
+            && let Some(cached) = self.prefetch_cache.get(&key)
+        {
+            self.apply_cached_preview(cached);
+            return;
+        }
         let req = PreviewLoadRequest {
             path,
             opts: PreviewOptions {
                 page: self.pdf_page,
-                dark_mode: self.theme.is_dark(),
+                dark_mode,
                 render_max_dim: Some(target_dim),
             },
             prev_volume: self.media_controls.volume,
             prev_muted: self.media_controls.muted,
+            is_prefetch: false,
         };
         if !self.async_loading {
             let cancel = AtomicBool::new(false);
@@ -689,48 +904,13 @@ impl QuickLookView {
         {
             self.stale_images.push(old_anim);
         }
+        let pdf_cache_dim = if payload.render_dim > 0 {
+            payload.render_dim
+        } else {
+            pdf_target_render_dim(100)
+        };
         self.rendered_image = doc.as_ref().and_then(|d| {
-            if let PreviewBody::AnimatedImage { frames, .. } = &d.body {
-                // Animated frames are NOT placed in the persistent 3-slot GPU cache
-                // so cycling frames reclaims the atlas slot on every step.
-                return payload
-                    .predecoded_image
-                    .clone()
-                    .or_else(|| frames.first().and_then(|f| decoded_to_render_image(f)));
-            }
-            let (decoded, cache_page, cache_dim): (&DecodedImage, usize, u32) = match &d.body {
-                PreviewBody::Image { image, .. } => (image.as_ref(), 0, 0),
-                PreviewBody::Svg { image, .. } => (image.as_ref(), 0, 0),
-                PreviewBody::Font { specimen, .. } => {
-                    (specimen.as_ref(), usize::from(self.theme.is_dark()), 0)
-                }
-                PreviewBody::Pdf {
-                    page: clamped_page,
-                    rendered: Some(img),
-                    ..
-                } => (
-                    img.as_ref(),
-                    *clamped_page,
-                    if payload.render_dim > 0 {
-                        payload.render_dim
-                    } else {
-                        pdf_target_render_dim(100)
-                    },
-                ),
-                _ => return None,
-            };
-            let key = RenderImageCacheKey::from_path(&d.path, d.size_bytes, cache_page, cache_dim);
-            if let Some(cached) = self.image_cache.get(&key) {
-                return Some(cached);
-            }
-            let handle = payload
-                .predecoded_image
-                .clone()
-                .or_else(|| decoded_to_render_image(decoded))?;
-            if let Some(evicted) = self.image_cache.insert(key, Arc::clone(&handle)) {
-                self.stale_images.push(evicted);
-            }
-            Some(handle)
+            self.promote_rendered_image(d, payload.predecoded_image.as_ref(), pdf_cache_dim)
         });
 
         if let Some(ref d) = doc
@@ -760,7 +940,37 @@ impl QuickLookView {
             self.media_controls = controls;
         }
         let _ = payload.path;
-        self.document = doc.map(Arc::new);
+        let doc_arc = doc.map(Arc::new);
+        if let Some(ref d) = doc_arc
+            && !d.is_media()
+        {
+            let cache_dim = if payload.render_dim > 0 {
+                payload.render_dim
+            } else {
+                pdf_target_render_dim(100)
+            };
+            if let Some(key) =
+                PrefetchKey::from_path(&d.path, self.pdf_page, payload.dark_mode, cache_dim)
+            {
+                let base_mem = d.estimated_memory_bytes();
+                let mem = if payload.predecoded_image.is_some() {
+                    base_mem.saturating_mul(2)
+                } else {
+                    base_mem
+                };
+                self.prefetch_cache.insert(
+                    key,
+                    CachedPreview {
+                        document: Arc::clone(d),
+                        predecoded_image: payload.predecoded_image,
+                        page: self.pdf_page,
+                        render_dim: cache_dim,
+                    },
+                    mem,
+                );
+            }
+        }
+        self.document = doc_arc;
     }
 
     fn advance_animated_image(&mut self) {
