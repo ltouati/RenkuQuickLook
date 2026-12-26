@@ -67,32 +67,48 @@
 
 ---
 
-## Building & Architecture
+## Developer
 
-<details>
-<summary><strong>Building From Source & Packaging (.hpkg)</strong></summary>
+Built in Rust with **GPUI (`gpui.rs`)** and [`ltouati/renku-gpui`](https://github.com/ltouati/renku-gpui) (`renku-kit` + Blade/Vulkan), plus native C++ shims for `BTranslationRoster`, BFS attributes, Media Kit playback, and Tracker IPC.
 
-Built in Rust with **GPUI (`gpui.rs`)** and [`ltouati/renku-gpui`](https://github.com/ltouati/renku-gpui) (`renku-kit` + Blade/Vulkan).
+### Architecture & Key Paths
+
+| Path | Responsibility |
+| :--- | :--- |
+| `src/providers.rs`, `src/loader.rs` | `QuickLookProvider` pipeline, single-worker coalescing async loader, 32 MiB LRU idle prefetch cache |
+| `src/pdf.rs`, `src/svg.rs`, `src/font_preview.rs`, `src/table.rs`, `src/markdown.rs`, `src/syntax.rs`, `src/animated.rs` | Pure-Rust decoders & renderers (`hayro`, `resvg`, `ttf-parser`/`fontdue`, RFC 4180 CSV, `pulldown-cmark`, `syntect`+`two-face`, `heif-oxide`) |
+| `src/embed.rs` | Reusable GPUI preview widgets (`render_embedded_document`, `render_metadata_view`, `render_loading_stage`) exported for embedded surfaces like [RenkuSpotLight](https://github.com/ltouati/RenkuSpotLight) |
+| `src/ui.rs` | Standalone `940×620` GPUI viewer with pan/zoom, native fullscreen, clipboard copy, and `Open With…` menu |
+| `cpp/quicklook_bridge.cpp`, `cpp/media_bridge.cpp` | Haiku `BTranslationRoster`, `BNode`/`BNodeInfo`, `BMimeType::GetSupportingApps`, `BMediaFile`/`BSoundPlayer`, and Tracker `'qltg'`/`'qlup'` IPC |
+| `data/catalogs/*.catkeys` | Localization catalogs (`en`, `fr`, `de`, `es`, `ja`) |
+
+### Build, Test & Package
 
 ```bash
 # 1. Host unit tests & Clippy
 cargo test --target x86_64-unknown-linux-gnu
 cargo clippy --target x86_64-unknown-linux-gnu --all-targets -- -D warnings
 
-# 2. Cross-compile for RenkuOS (x86_64-unknown-haiku) and build .hpkg
+# 2. Cross-compile for RenkuOS (x86_64-unknown-haiku)
+#    Requires RenkuOS x86_64 sysroot + nightly-2026-11-03 (rust-src)
 cargo build -Z build-std=std,panic_unwind --release --target x86_64-unknown-haiku
+
+# 3. Package into dist/renku_quicklook-0.1.0-1-x86_64.hpkg
 ./scripts/build-hpkg.sh
-# Output: dist/renku_quicklook-0.1.0-1-x86_64.hpkg
 ```
 
-</details>
-
 <details>
-<summary><strong>Technical Details & Reusable Embed Module</strong></summary>
+<summary><strong>Embedding Quick Look in Another GPUI App</strong></summary>
 
-- **Decoding pipeline (`QuickLookProvider`):** Haiku `BTranslationRoster` (20+ translators) + pure-Rust HEIC (`heif-oxide`/`rust_h265`), SVG (`resvg`), Fonts (`ttf-parser`/`fontdue`), PDF (`hayro`), Markdown (`pulldown-cmark`), Syntax (`syntect` + `two-face`), Haiku Media Kit (`BMediaFile`/`BSoundPlayer`), and bounded 64 KiB text / 500-entry folder guards.
-- **Tracker IPC:** Runs with `B_SINGLE_LAUNCH | B_BACKGROUND_APP` (hidden from Deskbar) and handles Tracker `Space` (`'qltg'`), selection updates (`'qlup'` / `B_REFS_RECEIVED`), and CLI relaunches (`B_ARGV_RECEIVED`).
-- **Library crate (`renku_quicklook::embed`):** Exports the shared GPUI preview renderer consumed directly by [RenkuSpotLight](https://github.com/ltouati/RenkuSpotLight).
+Add `renku-quicklook` as a library dependency and render `PreviewDocument` values directly with `renku_quicklook::embed::render_embedded_document`:
+
+```rust
+use renku_quicklook::embed::{EmbedRenderCtx, render_embedded_document};
+use renku_quicklook::providers::QuickLookEngine;
+```
+
+- Runs with `B_SINGLE_LAUNCH | B_BACKGROUND_APP` (hidden from Deskbar) and handles Tracker `Space` (`'qltg'`), selection updates (`'qlup'` / `B_REFS_RECEIVED`), and CLI relaunches (`B_ARGV_RECEIVED`).
+- Enforces bounded reads (64 KiB text, 64 MiB PDF, 500-entry folders) and immediate `AtomicBool` cancellation on navigation.
 
 </details>
 
