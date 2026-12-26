@@ -2,6 +2,22 @@
 
 Fast `Space`-bar Quick Look file previewer for **RenkuOS Tracker**, built in Rust with **GPUI (`gpui.rs`)** and [`ltouati/renku-gpui`](https://github.com/ltouati/renku-gpui) (`renku-kit` + Blade/Vulkan).
 
+![RenkuQuickLook — High-Resolution Image Preview](docs/screenshots/quicklook-image.png)
+
+## Screenshots
+
+| Multi-Page PDF (`hayro`) | Formatted Markdown + Source Toggle |
+| :---: | :---: |
+| ![Multi-Page PDF Preview](docs/screenshots/quicklook-pdf.png) | ![Formatted Markdown Preview](docs/screenshots/quicklook-markdown.png) |
+
+| Syntax-Highlighted Code (Dark Mode) | CSV / TSV Spreadsheet Table |
+| :---: | :---: |
+| ![Syntax-Highlighted Rust in Dark Mode](docs/screenshots/quicklook-code-dark.png) | ![CSV Table Preview](docs/screenshots/quicklook-table-csv.png) |
+
+| TrueType / OpenType Font Specimen |
+| :---: |
+| ![TrueType Font Specimen](docs/screenshots/quicklook-font.png) |
+
 ## Features
 - **Pluggable `QuickLookProvider` Pipeline (bounded, cancellation-safe, async):**
   - **Images, Animated GIF/WebP & RAW/HEIC/JXL/HVIF:** Decodes any format installed in Haiku's `BTranslationRoster` (20+ translators across all `BBitmap` color spaces including `B_RGB24` AVIF and `B_RGB24_BIG` RAW/DNG), native frame-by-frame **animated GIF/WebP** playback (with browser-standard delay normalization and zero atlas leaks), plus a built-in pure-Rust **HEIC/HEIF** decoder (`heif-oxide` + `rust_h265`, handling iPhone grid tiles, orientation, and Display P3 → sRGB).
