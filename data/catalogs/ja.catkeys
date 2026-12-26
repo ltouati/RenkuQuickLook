@@ -15,12 +15,12 @@ items	QuickLook		項目
 lines	QuickLook		行
 Truncated at 64 KiB preview limit	QuickLook		64 KiB プレビュー上限で切り詰めました
 File Details	QuickLook		ファイル詳細
-BFS Attributes	QuickLook		BFS 属性
-MIME Type	QuickLook		MIME タイプ
+File Attributes	QuickLook		ファイル属性
+File Type	QuickLook		ファイル種別
 Permissions	QuickLook		権限
 Size	QuickLook		サイズ
 Location	QuickLook		場所
-No BFS attributes	QuickLook		BFS 属性なし
+No file attributes	QuickLook		ファイル属性なし
 Unable to preview file	QuickLook		ファイルをプレビューできません
 No file selected	QuickLook		ファイルが選択されていません
 Source	QuickLook	Toolbar toggle to view raw Markdown source	ソース
@@ -47,3 +47,28 @@ Fullscreen	QuickLook	Toolbar button to enter fullscreen preview	全画面
 Exit Fullscreen	QuickLook	Toolbar button to leave fullscreen preview	全画面を終了
 Open With…	QuickLook	Popup menu header listing apps that support the file	別のアプリで開く…
 No other apps available	QuickLook	Fallback row when no supporting apps are found	他のアプリはありません
+Name	QuickLook	Metadata label for contact name	名前
+Nickname	QuickLook	Metadata label for contact nickname	ニックネーム
+Email	QuickLook	Metadata label for contact email	メール
+Company	QuickLook	Metadata label for contact company	会社
+Work Phone	QuickLook	Metadata label for work phone	勤務先電話
+Home Phone	QuickLook	Metadata label for home phone	自宅電話
+Fax	QuickLook	Metadata label for fax number	FAX
+Address	QuickLook	Metadata label for street address	住所
+City	QuickLook	Metadata label for city	市区町村
+State	QuickLook	Metadata label for state or region	都道府県
+Postal Code	QuickLook	Metadata label for postal code	郵便番号
+Country	QuickLook	Metadata label for country	国
+Group	QuickLook	Metadata label for contact group	グループ
+Website	QuickLook	Metadata label for website URL	ウェブサイト
+Subject	QuickLook	Metadata label for mail subject	件名
+From	QuickLook	Metadata label for mail sender	差出人
+To	QuickLook	Metadata label for mail recipient	宛先
+Date	QuickLook	Metadata label for date	日付
+Artist	QuickLook	Metadata label for audio artist	アーティスト
+Album	QuickLook	Metadata label for audio album	アルバム
+Track	QuickLook	Metadata label for audio track	トラック
+Title	QuickLook	Metadata label for media title	タイトル
+Year	QuickLook	Metadata label for release year	年
+Package	QuickLook	Metadata label for system package	パッケージ
+Package File	QuickLook	Metadata label for system package file	パッケージファイル

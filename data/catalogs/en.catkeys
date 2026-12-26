@@ -15,12 +15,12 @@ items	QuickLook		items
 lines	QuickLook		lines
 Truncated at 64 KiB preview limit	QuickLook		Truncated at 64 KiB preview limit
 File Details	QuickLook		File Details
-BFS Attributes	QuickLook		BFS Attributes
-MIME Type	QuickLook		MIME Type
+File Attributes	QuickLook		File Attributes
+File Type	QuickLook		File Type
 Permissions	QuickLook		Permissions
 Size	QuickLook		Size
 Location	QuickLook		Location
-No BFS attributes	QuickLook		No BFS attributes
+No file attributes	QuickLook		No file attributes
 Unable to preview file	QuickLook		Unable to preview file
 No file selected	QuickLook		No file selected
 Source	QuickLook	Toolbar toggle to view raw Markdown source	Source
@@ -47,3 +47,28 @@ Fullscreen	QuickLook	Toolbar button to enter fullscreen preview	Fullscreen
 Exit Fullscreen	QuickLook	Toolbar button to leave fullscreen preview	Exit Fullscreen
 Open With…	QuickLook	Popup menu header listing apps that support the file	Open With…
 No other apps available	QuickLook	Fallback row when no supporting apps are found	No other apps available
+Name	QuickLook	Metadata label for contact name	Name
+Nickname	QuickLook	Metadata label for contact nickname	Nickname
+Email	QuickLook	Metadata label for contact email	Email
+Company	QuickLook	Metadata label for contact company	Company
+Work Phone	QuickLook	Metadata label for work phone	Work Phone
+Home Phone	QuickLook	Metadata label for home phone	Home Phone
+Fax	QuickLook	Metadata label for fax number	Fax
+Address	QuickLook	Metadata label for street address	Address
+City	QuickLook	Metadata label for city	City
+State	QuickLook	Metadata label for state or region	State
+Postal Code	QuickLook	Metadata label for postal code	Postal Code
+Country	QuickLook	Metadata label for country	Country
+Group	QuickLook	Metadata label for contact group	Group
+Website	QuickLook	Metadata label for website URL	Website
+Subject	QuickLook	Metadata label for mail subject	Subject
+From	QuickLook	Metadata label for mail sender	From
+To	QuickLook	Metadata label for mail recipient	To
+Date	QuickLook	Metadata label for date	Date
+Artist	QuickLook	Metadata label for audio artist	Artist
+Album	QuickLook	Metadata label for audio album	Album
+Track	QuickLook	Metadata label for audio track	Track
+Title	QuickLook	Metadata label for media title	Title
+Year	QuickLook	Metadata label for release year	Year
+Package	QuickLook	Metadata label for system package	Package
+Package File	QuickLook	Metadata label for system package file	Package File

@@ -1270,7 +1270,7 @@ impl QuickLookProvider for FolderAndMetadataProvider {
 
         let perms = format!("{:04o}", meta.mode & 0o7777);
         let details = vec![
-            ("MIME Type".to_string(), meta.mime_type.clone()),
+            ("File Type".to_string(), meta.mime_type.clone()),
             ("Size".to_string(), meta.size_label.clone()),
             ("Permissions".to_string(), perms),
             ("Modified".to_string(), meta.modified_label.clone()),

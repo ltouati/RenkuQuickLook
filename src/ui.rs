@@ -1967,7 +1967,14 @@ impl QuickLookView {
                     icons: &mut self.icons,
                     scrollbar: &mut self.scrollbar,
                 };
-                render_metadata_view(&mut rctx, &doc.path, &doc.file_name, details, bfs_attrs)
+                render_metadata_view(
+                    &mut rctx,
+                    &doc.path,
+                    &doc.file_name,
+                    details,
+                    bfs_attrs,
+                    vp_h,
+                )
             }
         };
 

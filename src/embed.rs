@@ -17,8 +17,8 @@ use gpui::{
 };
 use image::{Frame, RgbaImage};
 use renku_kit::{
-    B_DARKEN_2_TINT, HaikuTheme, IconCache, ScrollBarState, renku_badge, renku_group_frame,
-    renku_separator, tint_color,
+    B_DARKEN_2_TINT, ControlLookMetrics, HaikuTheme, IconCache, ScrollBarState, renku_badge,
+    renku_group_frame, renku_separator, tint_color,
 };
 use smallvec::smallvec;
 use std::path::Path;
@@ -822,36 +822,166 @@ pub fn render_folder_entries(
     col
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetadataDisplayRow {
+    Section(String),
+    Pair(String, String),
+    Empty(String),
+}
+
+fn friendly_metadata_attr_label(raw: &str, catalog: &Catalog) -> Option<String> {
+    if matches!(
+        raw,
+        "BEOS:TYPE" | "BEOS:ICON" | "BEOS:M:STD_ICON" | "BEOS:L:STD_ICON" | "BEOS:PREF_APP"
+    ) || raw.starts_with("_trk/")
+    {
+        return None;
+    }
+    let known = match raw {
+        "META:name" => Some("Name"),
+        "META:nickname" => Some("Nickname"),
+        "META:email" => Some("Email"),
+        "META:company" => Some("Company"),
+        "META:wphone" => Some("Work Phone"),
+        "META:hphone" => Some("Home Phone"),
+        "META:fax" => Some("Fax"),
+        "META:address" => Some("Address"),
+        "META:city" => Some("City"),
+        "META:state" => Some("State"),
+        "META:zip" => Some("Postal Code"),
+        "META:country" => Some("Country"),
+        "META:group" => Some("Group"),
+        "META:url" => Some("Website"),
+        "MAIL:subject" => Some("Subject"),
+        "MAIL:from" => Some("From"),
+        "MAIL:to" => Some("To"),
+        "MAIL:when" => Some("Date"),
+        "Audio:Artist" => Some("Artist"),
+        "Audio:Album" => Some("Album"),
+        "Audio:Track" => Some("Track"),
+        "Media:Title" => Some("Title"),
+        "Media:Year" => Some("Year"),
+        "SYS:PACKAGE" => Some("Package"),
+        "SYS:PACKAGE_FILE" => Some("Package File"),
+        _ => None,
+    };
+    Some(match known {
+        Some(key) => catalog.tr(key).to_string(),
+        None => raw.to_string(),
+    })
+}
+
+/// Builds a flat, human-friendly list of metadata and file-attribute rows
+/// suitable for scrollable display in both standalone Quick Look and Spotlight.
+pub fn build_metadata_display_rows(
+    details: &[(String, String)],
+    bfs_attrs: &[(String, String)],
+    catalog: &Catalog,
+) -> Vec<MetadataDisplayRow> {
+    let mut rows = Vec::with_capacity(details.len() + bfs_attrs.len() + 2);
+    for (k, v) in details {
+        let key = if k == "MIME Type" { "File Type" } else { k.as_str() };
+        rows.push(MetadataDisplayRow::Pair(
+            catalog.tr(key).to_string(),
+            v.clone(),
+        ));
+    }
+
+    let friendly_attrs: Vec<(String, String)> = bfs_attrs
+        .iter()
+        .filter_map(|(k, v)| {
+            let label = friendly_metadata_attr_label(k, catalog)?;
+            Some((label, v.clone()))
+        })
+        .collect();
+
+    rows.push(MetadataDisplayRow::Section(
+        catalog.tr("File Attributes").to_string(),
+    ));
+    if friendly_attrs.is_empty() {
+        rows.push(MetadataDisplayRow::Empty(
+            catalog.tr("No file attributes").to_string(),
+        ));
+    } else {
+        for (k, v) in friendly_attrs {
+            rows.push(MetadataDisplayRow::Pair(k, v));
+        }
+    }
+    rows
+}
+
+fn metadata_row_height(m: &ControlLookMetrics) -> f32 {
+    (m.plain_font + 10.0).max(24.0)
+}
+
+/// Computes how many metadata rows fit cleanly beneath the 48px icon header.
+pub fn metadata_visible_rows(vp_h: f32, m: &ControlLookMetrics) -> usize {
+    // 32px outer vertical padding + 48px icon header + 10px gap + 18px inner frame padding
+    let chrome = 108.0;
+    let avail = (vp_h - chrome).max(metadata_row_height(m));
+    (avail / metadata_row_height(m)).floor().max(1.0) as usize
+}
+
 pub fn render_metadata_view(
     ctx: &mut EmbedRenderCtx<'_>,
     path: &Path,
     file_name: &str,
     details: &[(String, String)],
     bfs_attrs: &[(String, String)],
+    vp_h: f32,
 ) -> gpui::Div {
     let theme = ctx.theme;
     let catalog = ctx.catalog;
-    ctx.scrollbar.update_bounds(0, 1);
     let m = theme.metrics();
     let muted_fg = muted_panel_text(theme);
     let icon = ctx.icons.get_or_load(path, 48);
-    let mut det_rows = div().w_full().p(px(10.0)).flex().flex_col().gap(px(5.0));
-    for (k, v) in details {
-        det_rows = det_rows.child(metadata_row(theme, catalog.tr(k), v));
-    }
-    let mut attr_rows = div().w_full().p(px(10.0)).flex().flex_col().gap(px(4.0));
-    if bfs_attrs.is_empty() {
-        attr_rows = attr_rows.child(
-            div()
+
+    let rows = build_metadata_display_rows(details, bfs_attrs, catalog);
+    let visible = metadata_visible_rows(vp_h, &m);
+    ctx.scrollbar.update_bounds(rows.len(), visible);
+
+    let start = ctx.scrollbar.offset.min(rows.len());
+    let end = (start + ctx.scrollbar.visible_items).min(rows.len());
+    let row_h = metadata_row_height(&m);
+    let divider = if theme.is_dark() {
+        tint_color(theme.panel_bg, 0.78)
+    } else {
+        tint_color(theme.panel_bg, 1.16)
+    };
+
+    let mut rows_col = div().w_full().px(px(10.0)).py(px(6.0)).flex().flex_col();
+    for (idx, row) in rows[start..end].iter().enumerate() {
+        let el = match row {
+            MetadataDisplayRow::Section(title) => {
+                let mut sec = div()
+                    .w_full()
+                    .h(px(row_h))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_size(px(m.sub_font))
+                    .text_color(rgb(muted_fg))
+                    .child(title.clone());
+                if idx > 0 {
+                    sec = sec.border_t_1().border_color(rgb(divider));
+                }
+                sec
+            }
+            MetadataDisplayRow::Pair(k, v) => metadata_row(theme, k, v, row_h),
+            MetadataDisplayRow::Empty(msg) => div()
+                .w_full()
+                .h(px(row_h))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
                 .text_size(px(m.sub_font))
                 .text_color(rgb(muted_fg))
-                .child(catalog.tr("No BFS attributes").to_string()),
-        );
-    } else {
-        for (k, v) in bfs_attrs.iter().take(8) {
-            attr_rows = attr_rows.child(metadata_row(theme, k, v));
-        }
+                .child(msg.clone()),
+        };
+        rows_col = rows_col.child(el);
     }
+
     div()
         .size_full()
         .bg(rgb(theme.panel_bg))
@@ -862,6 +992,7 @@ pub fn render_metadata_view(
         .overflow_hidden()
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .flex_row()
                 .items_center()
@@ -882,14 +1013,13 @@ pub fn render_metadata_view(
                         .child(file_name.to_string()),
                 ),
         )
-        .child(div().w_full().child(renku_group_frame(theme, det_rows)))
         .child(
             div()
-                .text_size(px(m.sub_font))
-                .text_color(rgb(muted_fg))
-                .child(catalog.tr("BFS Attributes").to_string()),
+                .w_full()
+                .flex_1()
+                .overflow_hidden()
+                .child(renku_group_frame(theme, rows_col)),
         )
-        .child(div().w_full().child(renku_group_frame(theme, attr_rows)))
 }
 
 pub fn render_pdf_fallback_sheet(
@@ -1409,23 +1539,27 @@ pub fn render_embedded_document(
             sample_entries, ..
         } => render_folder_entries(theme, catalog, ctx.scrollbar, sample_entries, vp_h),
         PreviewBody::Metadata { details, bfs_attrs } => {
-            render_metadata_view(ctx, &doc.path, &doc.file_name, details, bfs_attrs)
+            render_metadata_view(ctx, &doc.path, &doc.file_name, details, bfs_attrs, vp_h)
         }
     }
 }
 
-fn metadata_row(theme: &HaikuTheme, key: &str, value: &str) -> gpui::Div {
+fn metadata_row(theme: &HaikuTheme, key: &str, value: &str, row_h: f32) -> gpui::Div {
     let m = theme.metrics();
     div()
         .w_full()
+        .h(px(row_h))
+        .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(12.0))
+        .overflow_hidden()
         .child(
             div()
-                .w(px(120.0))
+                .w(px(130.0))
                 .flex_shrink_0()
+                .overflow_hidden()
                 .whitespace_nowrap()
                 .text_size(px(m.sub_font))
                 .text_color(rgb(muted_panel_text(theme)))
@@ -1434,6 +1568,7 @@ fn metadata_row(theme: &HaikuTheme, key: &str, value: &str) -> gpui::Div {
         .child(
             div()
                 .flex_1()
+                .min_w(px(0.0))
                 .whitespace_nowrap()
                 .overflow_hidden()
                 .text_size(px(m.plain_font))
@@ -1491,5 +1626,57 @@ mod tests {
         // Dark theme text is bright -> muted is darker than text, lighter than panel_bg
         assert!((dark_muted & 0xff) < (dark.panel_text & 0xff));
         assert!((dark_muted & 0xff) > (dark.panel_bg & 0xff));
+    }
+
+    #[test]
+    fn metadata_rows_prettify_attrs_and_activate_scrollbar_in_compact_pane() {
+        let catalog = Catalog::for_locale("en_US.UTF-8");
+        let details = vec![
+            ("File Type".to_string(), "application/x-person".to_string()),
+            ("Size".to_string(), "0 B".to_string()),
+            ("Permissions".to_string(), "0644".to_string()),
+            ("Modified".to_string(), "2026-12-26 07:00".to_string()),
+            (
+                "Location".to_string(),
+                "/boot/home/people/Alice".to_string(),
+            ),
+        ];
+        let attrs = vec![
+            ("BEOS:TYPE".to_string(), "application/x-person".to_string()),
+            ("META:name".to_string(), "Alice Renku".to_string()),
+            ("META:email".to_string(), "alice@renkuos.org".to_string()),
+            ("META:company".to_string(), "RenkuOS".to_string()),
+            ("META:wphone".to_string(), "+33 1 23 45 67 89".to_string()),
+            ("SYS:PACKAGE".to_string(), "haiku-r1".to_string()),
+        ];
+
+        let rows = build_metadata_display_rows(&details, &attrs, &catalog);
+        // Internal BEOS:TYPE is filtered out; META:* and SYS:PACKAGE are prettified.
+        assert!(!rows.iter().any(|r| matches!(r, MetadataDisplayRow::Pair(k, _) if k == "BEOS:TYPE")));
+        assert!(rows.iter().any(|r| matches!(r, MetadataDisplayRow::Pair(k, v) if k == "Name" && v == "Alice Renku")));
+        assert!(rows.iter().any(|r| matches!(r, MetadataDisplayRow::Pair(k, v) if k == "Email" && v == "alice@renkuos.org")));
+        assert!(rows.iter().any(|r| matches!(r, MetadataDisplayRow::Pair(k, v) if k == "Company" && v == "RenkuOS")));
+        assert!(rows.iter().any(|r| matches!(r, MetadataDisplayRow::Pair(k, v) if k == "Package" && v == "haiku-r1")));
+        assert!(rows.iter().any(|r| matches!(r, MetadataDisplayRow::Section(s) if s == "File Attributes")));
+
+        // Verify French localization of friendly metadata labels and section heading.
+        let fr = Catalog::for_locale("fr_FR.UTF-8");
+        let fr_rows = build_metadata_display_rows(&details, &attrs, &fr);
+        assert!(fr_rows.iter().any(|r| matches!(r, MetadataDisplayRow::Pair(k, _) if k == "Type de fichier")));
+        assert!(fr_rows.iter().any(|r| matches!(r, MetadataDisplayRow::Section(s) if s == "Attributs du fichier")));
+        assert!(fr_rows.iter().any(|r| matches!(r, MetadataDisplayRow::Pair(k, v) if k == "Nom" && v == "Alice Renku")));
+
+        // In a 360px embedded Spotlight pane at 18px plain font, 11 rows must activate scrolling.
+        let mut theme = HaikuTheme::light();
+        theme.plain_font_size = 18.0;
+        let visible = metadata_visible_rows(360.0, &theme.metrics());
+        let mut sb = ScrollBarState::new();
+        sb.update_bounds(rows.len(), visible);
+        assert!(
+            sb.is_scrollable(),
+            "expected scrollable metadata pane for {} rows (visible={})",
+            rows.len(),
+            visible
+        );
     }
 }
