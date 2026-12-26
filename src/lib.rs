@@ -6,6 +6,7 @@
 
 pub mod animated;
 pub mod bridge;
+pub mod embed;
 pub mod font_preview;
 pub mod format;
 pub mod i18n;
