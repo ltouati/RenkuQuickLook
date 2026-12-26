@@ -67,6 +67,26 @@ pub fn viewport_mat_bg(theme: &HaikuTheme) -> u32 {
     }
 }
 
+/// Derives a WCAG 2.1 AA readable document accent color from the live system
+/// accent (`theme.control_highlight`) against `theme.doc_bg` so links and
+/// blockquote borders adapt cleanly to all 5 RenkuOS accent presets and custom
+/// themes in both Light and Dark modes.
+pub fn readable_doc_accent(theme: &HaikuTheme) -> u32 {
+    let mut color = theme.control_highlight;
+    if renku_kit::wcag_contrast_ratio(color, theme.doc_bg) >= 4.5 {
+        return color;
+    }
+    let target = if theme.is_dark() { 0xffffff } else { 0x000000 };
+    for step in 1..=10 {
+        let candidate = blend_rgb(color, target, step as f32 * 0.08);
+        if renku_kit::wcag_contrast_ratio(candidate, theme.doc_bg) >= 4.5 {
+            return candidate;
+        }
+        color = candidate;
+    }
+    target
+}
+
 pub fn render_icon_slot(
     handle: Option<Arc<RenderImage>>,
     size_px: f32,
@@ -283,7 +303,7 @@ pub fn render_inline_runs(
     force_bold: bool,
 ) -> gpui::Div {
     let is_dark = theme.is_dark();
-    let link_color = if is_dark { 0x6ca6e8 } else { 0x336698 };
+    let link_color = readable_doc_accent(theme);
     let muted_color = blend_rgb(base_color, theme.doc_bg, 0.38);
     let pill_bg = if is_dark { 0x2c3038 } else { 0xf0f2f5 };
     let pill_border = if is_dark { 0x434955 } else { 0xd8dce2 };
@@ -365,7 +385,7 @@ pub fn render_markdown_document(
     let code_bg = if is_dark { 0x24272e } else { 0xf6f8fa };
     let code_hdr_bg = if is_dark { 0x2d313a } else { 0xebeff4 };
     let code_border = if is_dark { 0x404652 } else { 0xd0d7de };
-    let accent = if is_dark { 0x6ca6e8 } else { 0x336698 };
+    let accent = readable_doc_accent(theme);
     let quote_bg = if is_dark { 0x252a32 } else { 0xf4f7fb };
     let quote_fg = blend_rgb(theme.doc_text, theme.doc_bg, 0.28);
     let sub_fg = muted_doc_text(theme);
@@ -1678,5 +1698,31 @@ mod tests {
             rows.len(),
             visible
         );
+    }
+
+    #[test]
+    fn readable_doc_accent_follows_all_five_presets_with_wcag_aa_contrast() {
+        use renku_kit::{AccentPreset, wcag_contrast_ratio};
+
+        let mut dark_colors = Vec::new();
+        for &preset in AccentPreset::ALL {
+            for base in [HaikuTheme::light(), HaikuTheme::dark()] {
+                let themed = base.with_accent(preset.rgb());
+                let accent = readable_doc_accent(&themed);
+                let ratio = wcag_contrast_ratio(accent, themed.doc_bg);
+                assert!(
+                    ratio >= 4.5,
+                    "preset {:?} (dark={}) failed WCAG AA on doc_bg: {ratio:.2}:1",
+                    preset,
+                    themed.is_dark()
+                );
+                if themed.is_dark() {
+                    dark_colors.push(accent);
+                }
+            }
+        }
+        // Distinct presets must not collapse to one hardcoded blue.
+        assert_ne!(dark_colors[0], dark_colors[2]);
+        assert_ne!(dark_colors[0], dark_colors[4]);
     }
 }
