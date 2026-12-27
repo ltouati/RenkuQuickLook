@@ -13,6 +13,7 @@ pub mod i18n;
 pub mod loader;
 pub mod markdown;
 pub mod media;
+pub mod nav_anim;
 pub mod pdf;
 pub mod providers;
 pub mod svg;

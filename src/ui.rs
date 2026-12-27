@@ -14,6 +14,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render, RenderImage,
     ScrollDelta, ScrollEvent, Styled, Window, div, img, px, rgb,
 };
+use renku_kit::animation::{Animated, Edge, Motion, RenkuAnimateExt, Transition, ms};
 use renku_kit::{
     B_DARKEN_2_TINT, B_DARKEN_3_TINT, ButtonStyle, HaikuTheme, IconCache, ScrollBarState,
     recessed_outer_frame, renku_button, renku_keycap, renku_separator, renku_vertical_scrollbar,
@@ -41,6 +42,10 @@ use renku_quicklook::loader::{
 };
 use renku_quicklook::media::{
     MediaControlsState, MediaKind, MediaSession, SKIP_INTERVAL_US, scrub_fraction,
+};
+use renku_quicklook::nav_anim::{
+    NavTransitionState, QUICKLOOK_APPEAR_MS, QUICKLOOK_APPEAR_OFFSET_Y, QUICKLOOK_COPIED_HUD_MS,
+    QUICKLOOK_OPEN_WITH_MS, clamp_sampled_zoom,
 };
 use renku_quicklook::providers::{PreviewBody, PreviewDocument, PreviewOptions, QuickLookEngine};
 use std::collections::VecDeque;
@@ -379,6 +384,10 @@ pub struct QuickLookView {
     prefetch_cache: PrefetchCache<CachedPreview>,
     stale_images: Vec<Arc<RenderImage>>,
     pan_zoom: PanZoomState,
+    animated_zoom: Animated<f32>,
+    sampled_zoom: f32,
+    nav_anim: NavTransitionState,
+    animate_ui: bool,
     pdf_rendered_dim: u32,
     pdf_page: usize,
     copied_until: Option<Instant>,
@@ -552,6 +561,10 @@ impl QuickLookView {
             prefetch_cache: PrefetchCache::new(MAX_PREFETCH_BYTES),
             stale_images: Vec::new(),
             pan_zoom: PanZoomState::new(),
+            animated_zoom: Animated::new(100.0),
+            sampled_zoom: 100.0,
+            nav_anim: NavTransitionState::new(),
+            animate_ui: auto_play_media,
             pdf_rendered_dim: pdf_target_render_dim(100),
             pdf_page: initial_page,
             copied_until: None,
@@ -769,6 +782,7 @@ impl QuickLookView {
             self.pdf_rendered_dim = pdf_target_render_dim(100);
         }
         self.document = Some(cached.document);
+        self.nav_anim.commit_pending();
     }
 
     fn enqueue_prefetch(&mut self, path: &Path, page: usize, render_dim: u32) {
@@ -866,8 +880,25 @@ impl QuickLookView {
         }
     }
 
+    fn sync_animated_zoom(&mut self) {
+        let target = self.pan_zoom.zoom_percent as f32;
+        if self.animate_ui {
+            self.animated_zoom.animate_to(target, Motion::snappy());
+        } else {
+            self.animated_zoom.snap_to(target);
+            self.sampled_zoom = target;
+        }
+    }
+
+    fn snap_zoom_reset(&mut self) {
+        self.pan_zoom.reset();
+        self.animated_zoom.snap_to(100.0);
+        self.sampled_zoom = 100.0;
+    }
+
     fn apply_zoom_step(&mut self, delta_steps: i32) {
         let next = self.pan_zoom.step_zoom(delta_steps);
+        self.sync_animated_zoom();
         if self.is_pdf_document() {
             let target_dim = pdf_target_render_dim(next);
             self.reload_pdf_for_zoom(target_dim);
@@ -876,6 +907,7 @@ impl QuickLookView {
 
     fn reset_zoom(&mut self) {
         self.pan_zoom.reset();
+        self.sync_animated_zoom();
         if self.is_pdf_document() {
             let target_dim = pdf_target_render_dim(100);
             self.reload_pdf_for_zoom(target_dim);
@@ -1044,6 +1076,9 @@ impl QuickLookView {
             }
         }
         self.document = doc_arc;
+        if self.document.is_some() {
+            self.nav_anim.commit_pending();
+        }
     }
 
     fn advance_animated_image(&mut self) {
@@ -1201,8 +1236,12 @@ impl QuickLookView {
     }
 
     fn step_sibling(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let prev = self.siblings.current_path().to_path_buf();
         let next = self.siblings.step(delta).to_path_buf();
-        self.pan_zoom.reset();
+        if next != prev {
+            self.nav_anim.stage_step(delta);
+        }
+        self.snap_zoom_reset();
         self.start_load(&next, 0, cx);
         self.echo_filter.record(&next);
         let _ = select_in_tracker(&next);
@@ -1222,6 +1261,7 @@ impl QuickLookView {
         // rapid Left/Right presses skip intermediate pages while decoding.
         let next = (self.pdf_page as isize + delta).clamp(0, (*total_pages - 1) as isize) as usize;
         if next != self.pdf_page {
+            self.nav_anim.stage_jump(self.pdf_page, next);
             self.pan_zoom.reset_pan();
             let cur = self.siblings.current_path().to_path_buf();
             self.start_load(&cur, next, cx);
@@ -1240,6 +1280,7 @@ impl QuickLookView {
         }
         let next = target_page.min(total_pages - 1);
         if next != self.pdf_page {
+            self.nav_anim.stage_jump(self.pdf_page, next);
             self.pan_zoom.reset_pan();
             let cur = self.siblings.current_path().to_path_buf();
             self.start_load(&cur, next, cx);
@@ -1285,7 +1326,8 @@ impl QuickLookView {
                         return;
                     }
                     self.siblings = SiblingList::from_path(&p);
-                    self.pan_zoom.reset();
+                    self.nav_anim.stage_step(1);
+                    self.snap_zoom_reset();
                     self.start_load(&p, 0, cx);
                     cx.notify();
                 }
@@ -1295,7 +1337,8 @@ impl QuickLookView {
                     }
                     if p != self.siblings.current_path() {
                         self.siblings = SiblingList::from_path(&p);
-                        self.pan_zoom.reset();
+                        self.nav_anim.stage_step(1);
+                        self.snap_zoom_reset();
                         self.start_load(&p, 0, cx);
                         cx.notify();
                     }
@@ -1552,13 +1595,16 @@ impl QuickLookView {
         } else {
             raw_fit.min(1.0)
         };
-        let scale = fit * (self.pan_zoom.zoom_percent as f32 / 100.0);
-        let draw_w = ((img_w as f32) * scale).max(32.0);
-        let draw_h = ((img_h as f32) * scale).max(32.0);
+        let target_scale = fit * (self.pan_zoom.zoom_percent as f32 / 100.0);
+        let target_w = ((img_w as f32) * target_scale).max(32.0);
+        let target_h = ((img_h as f32) * target_scale).max(32.0);
+        let draw_scale = fit * (self.sampled_zoom / 100.0);
+        let draw_w = ((img_w as f32) * draw_scale).max(32.0);
+        let draw_h = ((img_h as f32) * draw_scale).max(32.0);
 
         self.scrollbar.update_bounds(0, 1);
         self.pan_zoom
-            .update_bounds(draw_w + 24.0, draw_h + 24.0, inner_w, inner_h);
+            .update_bounds(target_w + 24.0, target_h + 24.0, inner_w, inner_h);
 
         let mut sheet = div()
             .flex_shrink_0()
@@ -1568,9 +1614,11 @@ impl QuickLookView {
             .child(img(handle).w(px(draw_w)).h(px(draw_h)));
 
         if self.pan_zoom.can_pan() {
+            let draw_max_x = ((draw_w + 24.0 - inner_w) * 0.5).max(0.0);
+            let draw_max_y = ((draw_h + 24.0 - inner_h) * 0.5).max(0.0);
             sheet = sheet
-                .left(px(self.pan_zoom.pan_x))
-                .top(px(self.pan_zoom.pan_y));
+                .left(px(self.pan_zoom.pan_x.clamp(-draw_max_x, draw_max_x)))
+                .top(px(self.pan_zoom.pan_y.clamp(-draw_max_y, draw_max_y)));
         }
 
         div()
@@ -1609,9 +1657,6 @@ impl QuickLookView {
         let sel_fg = self.theme.list_selected_text;
 
         let mut menu = div()
-            .absolute()
-            .top(px(48.0))
-            .right(px(12.0))
             .min_w(px(210.0))
             .max_w(px(280.0))
             .bg(rgb(menu_bg))
@@ -1622,6 +1667,7 @@ impl QuickLookView {
             .py(px(4.0))
             .flex()
             .flex_col()
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_this, _ev, _win, cx| {
@@ -1687,7 +1733,17 @@ impl QuickLookView {
                 );
             }
         }
-        menu
+        let mut anchor = div().absolute().top(px(48.0)).right(px(12.0));
+        if self.animate_ui {
+            anchor = anchor.child(menu.with_appear_transition(
+                "ql-open-with-pop",
+                Transition::move_edge(Edge::Top, 8.0).combined(Transition::opacity()),
+                Motion::ease_out(ms(QUICKLOOK_OPEN_WITH_MS)),
+            ));
+        } else {
+            anchor = anchor.child(menu);
+        }
+        anchor
     }
 
     fn render_viewport(
@@ -1705,7 +1761,7 @@ impl QuickLookView {
         };
         let border_col = tint_color(self.theme.panel_bg, B_DARKEN_2_TINT);
 
-        if show_loading
+        let content_el: gpui::Div = if show_loading
             && let Some((loading_path, started_at)) =
                 self.loading.as_ref().map(|l| (l.path.clone(), l.started_at))
         {
@@ -1715,55 +1771,9 @@ impl QuickLookView {
                 icons: &mut self.icons,
                 scrollbar: &mut self.scrollbar,
             };
-            let loading_inner = div()
-                .size_full()
-                .border_1()
-                .border_color(rgb(border_col))
-                .child(render_loading_stage(&mut rctx, &loading_path, started_at));
-            return div()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .overflow_hidden()
-                .px(px(8.0))
-                .py(px(6.0))
-                .bg(rgb(self.theme.panel_bg))
-                .child(recessed_outer_frame(&self.theme, true, loading_inner));
-        }
-
-        let Some(doc) = self.document.clone() else {
-            self.scrollbar.update_bounds(0, 1);
-            // During the initial 60 ms grace window before the first decode finishes,
-            // keep a calm recessed mat rather than flashing "Unable to preview file".
-            if self.loading.is_some() {
-                let blank_inner = div()
-                    .size_full()
-                    .border_1()
-                    .border_color(rgb(border_col))
-                    .bg(rgb(mat_bg));
-                return div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .w_full()
-                    .overflow_hidden()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .bg(rgb(self.theme.panel_bg))
-                    .child(recessed_outer_frame(&self.theme, true, blank_inner));
-            }
-            return div()
-                .flex_1()
-                .w_full()
-                .bg(rgb(mat_bg))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(m.plain_font))
-                .text_color(rgb(tint_color(self.theme.panel_text, 0.6)))
-                .child(self.catalog.tr("Unable to preview file").to_string());
-        };
-
-        let content_el: gpui::Div = match &doc.body {
+            render_loading_stage(&mut rctx, &loading_path, started_at)
+        } else if let Some(doc) = self.document.clone() {
+            match &doc.body {
             PreviewBody::Image { image, .. } => {
                 if let Some(handle) = self.rendered_image.clone() {
                     self.render_zoomable_sheet(
@@ -2081,6 +2091,40 @@ impl QuickLookView {
                     vp_h,
                 )
             }
+        }
+        } else {
+            self.scrollbar.update_bounds(0, 1);
+            if self.loading.is_some() {
+                // During the initial 60 ms grace window before the first decode
+                // finishes, keep a calm recessed mat rather than flashing error text.
+                div().size_full().bg(rgb(mat_bg))
+            } else {
+                div()
+                    .size_full()
+                    .bg(rgb(mat_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(m.plain_font))
+                    .text_color(rgb(tint_color(self.theme.panel_text, 0.6)))
+                    .child(self.catalog.tr("Unable to preview file").to_string())
+            }
+        };
+
+        let animated_content: gpui::AnyElement = if self.animate_ui {
+            let nav_gen = self.nav_anim.generation();
+            let nav_tl = self.nav_anim.slide_timeline();
+            content_el
+                .with_keyframes("ql-vp-nav", nav_gen, nav_tl, |el, (alpha, dx)| {
+                    if dx.abs() < 0.01 && (alpha - 1.0).abs() < 0.001 {
+                        el
+                    } else {
+                        el.relative().left(px(dx)).opacity(alpha.clamp(0.0, 1.0))
+                    }
+                })
+                .into_any_element()
+        } else {
+            content_el.into_any_element()
         };
 
         let mut scroll_inner = div()
@@ -2090,7 +2134,7 @@ impl QuickLookView {
             .border_1()
             .border_color(rgb(border_col))
             .on_scroll(cx.listener(Self::on_scroll))
-            .child(div().flex_1().h_full().overflow_hidden().child(content_el));
+            .child(div().flex_1().h_full().overflow_hidden().child(animated_content));
 
         if self.scrollbar.is_scrollable() {
             let arrow_count = if self.theme.double_arrows { 4.0 } else { 2.0 };
@@ -2161,6 +2205,10 @@ impl Render for QuickLookView {
         }
         renku_kit::flush_evicted_kit_images(window, cx);
         self.sync_window_title(window);
+        self.sampled_zoom = clamp_sampled_zoom(
+            self.animated_zoom.sample(window, cx),
+            self.pan_zoom.zoom_percent,
+        );
         let has_existing_doc = self.document.is_some();
         let show_loading = self
             .loading
@@ -2419,24 +2467,44 @@ impl Render for QuickLookView {
         let open_with_overlay = self
             .open_with_open
             .then(|| self.render_open_with_menu(cx));
+        let copied_hud = self.is_copied_active().then(|| {
+            let hud_bg = if self.theme.is_dark() {
+                0x1b2430
+            } else {
+                0x243040
+            };
+            let pill = div()
+                .px(px(14.0))
+                .py(px(6.0))
+                .rounded(px(14.0))
+                .bg(rgb(hud_bg))
+                .border_1()
+                .border_color(rgb(self.theme.control_highlight))
+                .shadow_md()
+                .text_size(px(m.plain_font))
+                .text_color(rgb(0xffffff))
+                .child(self.catalog.tr("Copied").to_string());
+            let mut holder = div()
+                .absolute()
+                .bottom(px(if is_media { 112.0 } else { 42.0 }))
+                .left(px(0.0))
+                .right(px(0.0))
+                .flex()
+                .justify_center();
+            if self.animate_ui {
+                holder = holder.child(pill.with_appear_transition(
+                    "ql-copied-hud",
+                    Transition::move_edge(Edge::Bottom, 6.0).combined(Transition::opacity()),
+                    Motion::ease_out(ms(QUICKLOOK_COPIED_HUD_MS)),
+                ));
+            } else {
+                holder = holder.child(pill);
+            }
+            holder
+        });
 
-        let mut root = div()
-            .relative()
-            .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::on_key_down))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _ev, _win, cx| {
-                    if this.open_with_open {
-                        this.open_with_open = false;
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+        let panel_chrome = div()
             .size_full()
-            .bg(rgb(self.theme.panel_bg))
             .flex()
             .flex_col()
             // Authentic Haiku Toolbar with generous vertical padding for Default button bezel
@@ -2565,6 +2633,42 @@ impl Render for QuickLookView {
                             )
                     }),
             );
+
+        let chrome_el: gpui::AnyElement = if self.animate_ui {
+            panel_chrome
+                .with_appear_transition(
+                    "ql-panel-appear",
+                    Transition::move_edge(Edge::Bottom, QUICKLOOK_APPEAR_OFFSET_Y)
+                        .combined(Transition::opacity()),
+                    Motion::ease_out_cubic(ms(QUICKLOOK_APPEAR_MS)).warmup_frames(1),
+                )
+                .into_any_element()
+        } else {
+            panel_chrome.into_any_element()
+        };
+
+        let mut root = div()
+            .relative()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _win, cx| {
+                    if this.open_with_open {
+                        this.open_with_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .size_full()
+            .overflow_hidden()
+            .bg(rgb(self.theme.panel_bg))
+            .child(chrome_el);
+        if let Some(hud) = copied_hud {
+            root = root.child(hud);
+        }
         if let Some(menu) = open_with_overlay {
             root = root.child(menu);
         }
