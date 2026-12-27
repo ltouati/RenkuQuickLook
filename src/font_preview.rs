@@ -8,6 +8,7 @@ use crate::bridge::{DecodedImage, read_regular_file_bounded};
 use fontdue::{Font, FontSettings};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
+use std::sync::OnceLock;
 use ttf_parser::{Face, name_id};
 
 pub const MAX_FONT_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -66,6 +67,253 @@ fn rgb_to_bgra(hex: u32) -> [u8; 4] {
     ]
 }
 
+struct SpecimenContent {
+    line1: String,
+    line2: String,
+    line3: String,
+    pangram: String,
+}
+
+struct ScriptSpecimen {
+    probes: &'static [char],
+    alt_probes: &'static [char],
+    line1: &'static str,
+    line2: &'static str,
+    line3: &'static str,
+    pangram: &'static str,
+}
+
+const SCRIPT_SPECIMENS: &[ScriptSpecimen] = &[
+    ScriptSpecimen {
+        probes: &['A', 'E', 'O', 'T'],
+        alt_probes: &['a', 'e', 'o', 't'],
+        line1: "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        line2: "abcdefghijklmnopqrstuvwxyz",
+        line3: "0123456789   !@#$%&*()+-=[]{};:'\",.<>?/",
+        pangram: "The quick brown fox jumps over the lazy dog.",
+    },
+    ScriptSpecimen {
+        probes: &['А', 'Е', 'О', 'Т'],
+        alt_probes: &['а', 'е', 'о', 'т'],
+        line1: "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ",
+        line2: "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+        line3: "0123456789   !@#$%&*()+-=[]{};:'\",.<>?/",
+        pangram: "Съешь же ещё этих мягких французских булок, да выпей чаю.",
+    },
+    ScriptSpecimen {
+        probes: &['Α', 'Ε', 'Ο', 'Τ'],
+        alt_probes: &['α', 'ε', 'ο', 'τ'],
+        line1: "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ",
+        line2: "αβγδεζηθικλμνξοπρστυφχψω",
+        line3: "0123456789   !@#$%&*()+-=[]{};:'\",.<>?/",
+        pangram: "Ξεσκεπάζω την ψυχοφθόρα βδελυγμία.",
+    },
+    ScriptSpecimen {
+        probes: &['ก', 'ข', 'ค', 'น'],
+        alt_probes: &[],
+        line1: "กขฃคฅฆงจฉชซฌญฎฏฐฑฒณดตถทธนบปผฝพฟภมยรลวศษสหฬอฮ",
+        line2: "ะ า เ แ โ ใ ไ ำ   ๐๑๒๓๔๕๖๗๘๙   ฿ ฯ ๆ",
+        line3: "0123456789   ()+-=[]{};:'\",.<>?/",
+        pangram: "เป็นมนุษย์สุดประเสริฐเลิศคุณค่า กว่าบรรดาฝูงสัตว์เดรัจฉาน",
+    },
+    ScriptSpecimen {
+        probes: &['א', 'ב', 'ג', 'ש'],
+        alt_probes: &[],
+        line1: "אבגדהוזחטיכלמנסעפצקרשת",
+        line2: "ך ם ן ף ץ   0123456789",
+        line3: "!@#$%&*()+-=[]{};:'\",.<>?/",
+        pangram: "דג סקרן שט בים מאוכזב ולפתע מצא חברה",
+    },
+    ScriptSpecimen {
+        probes: &['ا', 'ب', 'ت', 'م'],
+        alt_probes: &[],
+        line1: "ابتثجحخدذرزسشصضطظعغفقكلمنهوي",
+        line2: "٠١٢٣٤٥٦٧٨٩   0123456789",
+        line3: "، ؛ ؟ ! ( ) - + = : .",
+        pangram: "أبجد هوز حطي كلمن سعفص قرشت ثخذ ضظغ",
+    },
+    ScriptSpecimen {
+        probes: &['अ', 'क', 'ख', 'म'],
+        alt_probes: &[],
+        line1: "अआइईउऊएऐओऔ कखगघचछजझटठडढणतथदधनपफबभमयरलवशषसह",
+        line2: "०१२३४५६७८९   0123456789",
+        line3: "। ॥ ( ) - + = : , . ?",
+        pangram: "कखगघङ चछजझञ टठडढण तथदधन पफबभम यरलवशषसह",
+    },
+    ScriptSpecimen {
+        probes: &['あ', 'い', 'う', 'の'],
+        alt_probes: &['ア', 'イ', 'ウ', 'カ'],
+        line1: "あいうえおかきくけこさしすせそたちつてとなにぬねの",
+        line2: "アイウエオカキクケコサシスセソタチツテトナニヌネノ",
+        line3: "0123456789   「」・、。！？",
+        pangram: "いろはにほへと ちりぬるを わかよたれそ つねならむ",
+    },
+    ScriptSpecimen {
+        probes: &['가', '나', '다', '한'],
+        alt_probes: &[],
+        line1: "가나다라마바사아자차카타파하",
+        line2: "거너더러머버서어저처커터퍼허",
+        line3: "0123456789   !@#$%&*()+-=.,?",
+        pangram: "다람쥐 헌 쳇바퀴에 타고파 키스의 고유조건은 입술끼리 만나야",
+    },
+    ScriptSpecimen {
+        probes: &['永', '中', '文', '人'],
+        alt_probes: &['一', '二', '三', '日'],
+        line1: "永和九年 歲在癸丑 暮春之初 會於會稽山陰之蘭亭",
+        line2: "天地玄黃 宇宙洪荒 日月盈昃 辰宿列張",
+        line3: "〇一二三四五六七八九十   0123456789",
+        pangram: "永和九年，歲在癸丑，暮春之初，會於會稽山陰之蘭亭。",
+    },
+];
+
+fn ui_fallback_font() -> Option<&'static Font> {
+    static UI_FALLBACK: OnceLock<Option<Font>> = OnceLock::new();
+    UI_FALLBACK
+        .get_or_init(|| {
+            for candidate in [
+                "/boot/system/data/fonts/ttfonts/NotoSans-Regular.ttf",
+                "/boot/system/data/fonts/ttfonts/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            ] {
+                let path = Path::new(candidate);
+                let Some(bytes) = read_regular_file_bounded(path, MAX_FONT_FILE_BYTES) else {
+                    continue;
+                };
+                if let Ok(face) = Face::parse(&bytes, 0)
+                    && face.units_per_em() >= MIN_FONT_UNITS_PER_EM
+                    && let Ok(font) = Font::from_bytes(bytes, FontSettings::default())
+                {
+                    return Some(font);
+                }
+            }
+            None
+        })
+        .as_ref()
+}
+
+fn is_sampleable_cmap_char(ch: char) -> bool {
+    let cp = ch as u32;
+    !ch.is_control()
+        && !ch.is_whitespace()
+        && !(0xE000..=0xF8FF).contains(&cp) // Private Use Area
+        && !(0xFE00..=0xFE0F).contains(&cp) // Variation Selectors
+        && !(0x200B..=0x200F).contains(&cp) // Zero-width / BiDi
+        && !(0x202A..=0x202E).contains(&cp)
+        && !(0x2066..=0x2069).contains(&cp)
+}
+
+fn collect_cmap_sample_chars(font: &Font) -> Vec<char> {
+    let mut chars: Vec<char> = font
+        .chars()
+        .keys()
+        .copied()
+        .filter(|&c| is_sampleable_cmap_char(c))
+        .collect();
+    chars.sort_unstable();
+    chars.truncate(160);
+    chars
+}
+
+fn mapped_non_ws_count(has_char: &impl Fn(char) -> bool, text: &str) -> usize {
+    text.chars()
+        .filter(|&c| !c.is_whitespace() && has_char(c))
+        .count()
+}
+
+fn matches_probe_set(has_char: &impl Fn(char) -> bool, probes: &[char]) -> bool {
+    if probes.is_empty() {
+        return false;
+    }
+    let hits = probes.iter().filter(|&&c| has_char(c)).count();
+    hits >= probes.len().min(3)
+}
+
+fn build_cmap_specimen(cmap_chars: &[char]) -> SpecimenContent {
+    let slice_line = |start: usize, count: usize| -> String {
+        if start >= cmap_chars.len() {
+            return String::new();
+        }
+        let end = (start + count).min(cmap_chars.len());
+        let mut out = String::with_capacity((end - start) * 2);
+        for (i, &ch) in cmap_chars[start..end].iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            out.push(ch);
+        }
+        out
+    };
+
+    let line1 = slice_line(0, 26);
+    let line2 = slice_line(26, 26);
+    let line3 = slice_line(52, 26);
+    let pangram = slice_line(0, 32);
+    SpecimenContent {
+        line1,
+        line2,
+        line3,
+        pangram,
+    }
+}
+
+fn select_specimen_content(
+    has_char: impl Fn(char) -> bool,
+    cmap_chars: &[char],
+) -> SpecimenContent {
+    for spec in SCRIPT_SPECIMENS {
+        if matches_probe_set(&has_char, spec.probes)
+            || matches_probe_set(&has_char, spec.alt_probes)
+        {
+            let mut line1 = spec.line1.to_string();
+            let mut line2 = spec.line2.to_string();
+            let mut line3 = spec.line3.to_string();
+            let mut pangram = spec.pangram.to_string();
+
+            // Adapt uppercase-only / lowercase-only display fonts automatically.
+            if mapped_non_ws_count(&has_char, &line1) < 3
+                && mapped_non_ws_count(&has_char, &line2) >= 3
+            {
+                line1 = line2.clone();
+            }
+            if mapped_non_ws_count(&has_char, &line2) < 3 {
+                line2.clear();
+            }
+            if mapped_non_ws_count(&has_char, &line3) < 3 {
+                line3.clear();
+            }
+            let base_hits = mapped_non_ws_count(&has_char, &pangram);
+            let upper = pangram.to_uppercase();
+            if mapped_non_ws_count(&has_char, &upper) > base_hits {
+                pangram = upper;
+            }
+            if mapped_non_ws_count(&has_char, &pangram) < 4 {
+                pangram = if !line1.is_empty() {
+                    line1.clone()
+                } else {
+                    build_cmap_specimen(cmap_chars).pangram
+                };
+            }
+            return SpecimenContent {
+                line1,
+                line2,
+                line3,
+                pangram,
+            };
+        }
+    }
+
+    build_cmap_specimen(cmap_chars)
+}
+
+struct TextStyle<'a> {
+    font: &'a Font,
+    fallback: Option<&'a Font>,
+    size_px: f32,
+    fg: [u8; 4],
+}
+
 struct SpecimenCanvas {
     bgra: Vec<u8>,
     width: usize,
@@ -97,19 +345,52 @@ impl SpecimenCanvas {
 
     fn draw_text(
         &mut self,
-        font: &Font,
+        style: TextStyle<'_>,
         text: &str,
-        size_px: f32,
         origin: (f32, f32),
         max_x: f32,
-        fg: [u8; 4],
     ) {
+        let TextStyle {
+            font,
+            fallback,
+            size_px,
+            fg,
+        } = style;
         let (start_x, baseline_y) = origin;
         let mut pen_x = start_x;
         for ch in text.chars().take(MAX_SPECIMEN_DRAW_CHARS) {
+            if ch.is_whitespace() {
+                let space_adv = if font.lookup_glyph_index(' ') != 0 {
+                    font.metrics(' ', size_px).advance_width
+                } else if let Some(fb) = fallback
+                    && fb.lookup_glyph_index(' ') != 0
+                {
+                    fb.metrics(' ', size_px).advance_width
+                } else {
+                    size_px * 0.28
+                };
+                if space_adv.is_finite() && space_adv > 0.0 {
+                    if pen_x + space_adv > max_x && pen_x > start_x {
+                        break;
+                    }
+                    pen_x += space_adv;
+                }
+                continue;
+            }
+
+            let active_font = if font.lookup_glyph_index(ch) != 0 {
+                font
+            } else if let Some(fb) = fallback
+                && fb.lookup_glyph_index(ch) != 0
+            {
+                fb
+            } else {
+                continue;
+            };
+
             // Query cheap outline bounds BEFORE calling `font.rasterize`, which
             // allocates `vec![0.0f32; w * h + 3]` with no internal cap (QL-C2).
-            let pre = font.metrics(ch, size_px);
+            let pre = active_font.metrics(ch, size_px);
             if !pre.advance_width.is_finite() || pre.advance_width < 0.0 {
                 continue;
             }
@@ -120,7 +401,7 @@ impl SpecimenCanvas {
                 pen_x += pre.advance_width;
                 continue;
             }
-            let (metrics, bitmap) = font.rasterize(ch, size_px);
+            let (metrics, bitmap) = active_font.rasterize(ch, size_px);
             if !metrics.advance_width.is_finite() || metrics.advance_width < 0.0 {
                 continue;
             }
@@ -195,6 +476,9 @@ pub fn render_font_bytes(data: &[u8], dark_mode: bool) -> Option<FontSpecimen> {
         let rule = rgb_to_bgra(if dark_mode { 0x383c44 } else { 0xd8dce2 });
 
         let mut canvas = SpecimenCanvas::new(w, h, bg);
+        let ui_fallback = ui_fallback_font();
+        let cmap_chars = collect_cmap_sample_chars(&font);
+        let specimen = select_specimen_content(|c| font.lookup_glyph_index(c) != 0, &cmap_chars);
 
         let pad = 40.0;
         let max_x = (w as f32) - pad;
@@ -203,7 +487,17 @@ pub fn render_font_bytes(data: &[u8], dark_mode: bool) -> Option<FontSpecimen> {
         } else {
             format!("{family} {style}")
         };
-        canvas.draw_text(&font, &title, 42.0, (pad, 76.0), max_x, fg);
+        canvas.draw_text(
+            TextStyle {
+                font: &font,
+                fallback: ui_fallback,
+                size_px: 42.0,
+                fg,
+            },
+            &title,
+            (pad, 76.0),
+            max_x,
+        );
 
         let meta_line = format!(
             "{style}  ·  Weight {weight}{}  ·  {glyph_count} glyphs",
@@ -215,25 +509,63 @@ pub fn render_font_bytes(data: &[u8], dark_mode: bool) -> Option<FontSpecimen> {
                 ""
             }
         );
-        canvas.draw_text(&font, &meta_line, 16.0, (pad, 108.0), max_x, muted);
+        canvas.draw_text(
+            TextStyle {
+                font: &font,
+                fallback: ui_fallback,
+                size_px: 16.0,
+                fg: muted,
+            },
+            &meta_line,
+            (pad, 108.0),
+            max_x,
+        );
         canvas.draw_hline(pad as usize, w - pad as usize, 126, rule);
 
-        // Character set showcase
-        canvas.draw_text(&font, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", 24.0, (pad, 174.0), max_x, fg);
-        canvas.draw_text(&font, "abcdefghijklmnopqrstuvwxyz", 24.0, (pad, 212.0), max_x, fg);
-        canvas.draw_text(
-            &font,
-            "0123456789   !@#$%&*()+-=[]{};:'\",.<>?/",
-            22.0,
-            (pad, 250.0),
-            max_x,
-            muted,
-        );
+        // Character set showcase (strictly native glyphs of the previewed font — no fallback)
+        if !specimen.line1.is_empty() {
+            canvas.draw_text(
+                TextStyle {
+                    font: &font,
+                    fallback: None,
+                    size_px: 24.0,
+                    fg,
+                },
+                &specimen.line1,
+                (pad, 174.0),
+                max_x,
+            );
+        }
+        if !specimen.line2.is_empty() {
+            canvas.draw_text(
+                TextStyle {
+                    font: &font,
+                    fallback: None,
+                    size_px: 24.0,
+                    fg,
+                },
+                &specimen.line2,
+                (pad, 212.0),
+                max_x,
+            );
+        }
+        if !specimen.line3.is_empty() {
+            canvas.draw_text(
+                TextStyle {
+                    font: &font,
+                    fallback: None,
+                    size_px: 22.0,
+                    fg: muted,
+                },
+                &specimen.line3,
+                (pad, 250.0),
+                max_x,
+            );
+        }
         canvas.draw_hline(pad as usize, w - pad as usize, 274, rule);
 
         // Multi-size typographic waterfall (sizes tuned so even heavy display faces
         // render the complete pangram with comfortable right margin).
-        const PANGRAM: &str = "The quick brown fox jumps over the lazy dog.";
         let waterfall = [
             (14.0, 316.0),
             (18.0, 356.0),
@@ -243,8 +575,28 @@ pub fn render_font_bytes(data: &[u8], dark_mode: bool) -> Option<FontSpecimen> {
         ];
         for (sz, y) in waterfall {
             let tag = format!("{:.0}", sz);
-            canvas.draw_text(&font, &tag, 13.0, (pad, y), pad + 34.0, muted);
-            canvas.draw_text(&font, PANGRAM, sz, (pad + 42.0, y), max_x, fg);
+            canvas.draw_text(
+                TextStyle {
+                    font: &font,
+                    fallback: ui_fallback,
+                    size_px: 13.0,
+                    fg: muted,
+                },
+                &tag,
+                (pad, y),
+                pad + 34.0,
+            );
+            canvas.draw_text(
+                TextStyle {
+                    font: &font,
+                    fallback: None,
+                    size_px: sz,
+                    fg,
+                },
+                &specimen.pangram,
+                (pad + 42.0, y),
+                max_x,
+            );
         }
 
         let mut details = vec![
@@ -384,5 +736,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn selects_script_appropriate_and_cmap_fallback_specimens() {
+        // 1. Standard Latin font selects Latin showcase & pangram.
+        let latin = select_specimen_content(|c| c.is_ascii_graphic(), &[]);
+        assert!(latin.line1.contains('A') && latin.line1.contains('Z'));
+        assert!(latin.line2.contains('a') && latin.line2.contains('z'));
+        assert!(latin.pangram.contains("quick brown fox"));
+
+        // 2. Thai-only font (like NotoSerifThai-Thin.ttf) selects Thai glyphs, zero Latin letters.
+        let is_thai = |c: char| ('\u{0E01}'..='\u{0E5B}').contains(&c);
+        let thai_cmap: Vec<char> = ('\u{0E01}'..='\u{0E5B}').collect();
+        let thai = select_specimen_content(is_thai, &thai_cmap);
+        assert!(thai.line1.contains('ก') && thai.line1.contains('ฮ'));
+        assert!(thai.pangram.chars().any(is_thai));
+        assert!(!thai.line1.chars().any(|c| c.is_ascii_alphabetic()));
+        assert!(!thai.pangram.chars().any(|c| c.is_ascii_alphabetic()));
+
+        // 3. Uppercase-only Latin display font adapts pangram to uppercase.
+        let is_caps = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit();
+        let caps = select_specimen_content(is_caps, &[]);
+        assert!(caps.pangram.contains("THE QUICK BROWN FOX"));
+
+        // 4. Symbol / unlisted script font falls back to actual mapped cmap glyphs.
+        let symbols: Vec<char> = ('\u{2190}'..='\u{21CF}').collect();
+        let sym_spec = select_specimen_content(|c| symbols.contains(&c), &symbols);
+        assert!(!sym_spec.line1.is_empty());
+        assert!(!sym_spec.pangram.is_empty());
+        assert!(sym_spec
+            .pangram
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .all(|c| symbols.contains(&c)));
     }
 }
