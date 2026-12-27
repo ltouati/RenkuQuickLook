@@ -6,34 +6,36 @@
 use crate::bridge::{DecodedImage, read_regular_file_bounded};
 use flate2::read::GzDecoder;
 use resvg::tiny_skia::{Pixmap, Transform};
-use resvg::usvg::{ImageHrefResolver, Options, Tree, fontdb};
+use resvg::usvg::{FontdbResolver, ImageHrefResolver, Options, Resolvers, Tree, fontdb};
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 pub const MAX_SVG_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_SVG_DATA_URI_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SVG_RENDER_DIM: u32 = 1400;
 
-fn shared_svg_fontdb() -> Arc<fontdb::Database> {
-    static DB: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
-    Arc::clone(DB.get_or_init(|| {
-        let mut db = fontdb::Database::new();
-        let user_fonts = renku_kit::user_home_dir("/boot/home")
-            .join("config/non-packaged/data/fonts");
-        for dir in [
-            PathBuf::from("/boot/system/data/fonts/ttfonts"),
-            user_fonts,
-            PathBuf::from("/usr/share/fonts/truetype/noto"),
-            PathBuf::from("/usr/share/fonts/truetype/dejavu"),
-        ] {
-            if dir.is_dir() {
-                db.load_fonts_dir(&dir);
+fn shared_svg_font_resolver() -> &'static FontdbResolver {
+    static RESOLVER: OnceLock<FontdbResolver> = OnceLock::new();
+    RESOLVER.get_or_init(|| {
+        FontdbResolver::new(|| {
+            let mut db = fontdb::Database::new();
+            let user_fonts = renku_kit::user_home_dir("/boot/home")
+                .join("config/non-packaged/data/fonts");
+            for dir in [
+                PathBuf::from("/boot/system/data/fonts/ttfonts"),
+                user_fonts,
+                PathBuf::from("/usr/share/fonts/truetype/noto"),
+                PathBuf::from("/usr/share/fonts/truetype/dejavu"),
+            ] {
+                if dir.is_dir() {
+                    db.load_fonts_dir(&dir);
+                }
             }
-        }
-        Arc::new(db)
-    }))
+            db
+        })
+    })
 }
 
 /// Converts `tiny_skia` premultiplied RGBA8 pixels into straight BGRA8 for GPUI.
@@ -87,21 +89,24 @@ pub fn render_svg_bytes(data: &[u8], max_dim: u32) -> Option<(DecodedImage, (u32
     catch_unwind(AssertUnwindSafe(|| {
         let default_data = ImageHrefResolver::default_data_resolver();
         let opts = Options {
-            fontdb: shared_svg_fontdb(),
             resources_dir: None,
-            image_href_resolver: ImageHrefResolver {
-                resolve_data: Box::new(move |mime, raw, opts| {
+            max_depth: 256,
+            ..Default::default()
+        };
+        let resolvers = Resolvers {
+            image_href: ImageHrefResolver {
+                resolve_data: Box::new(move |mime, raw, opts, resolvers| {
                     if raw.len() > MAX_SVG_DATA_URI_BYTES {
                         return None;
                     }
-                    default_data(mime, raw, opts)
+                    default_data(mime, raw, opts, resolvers)
                 }),
                 // Never read arbitrary local files, FIFOs, or `/dev/zero` via SVG hrefs.
-                resolve_string: Box::new(|_, _| None),
+                resolve_string: Box::new(|_, _, _| None),
             },
-            ..Default::default()
+            font: shared_svg_font_resolver(),
         };
-        let tree = Tree::from_str(xml_str, &opts).ok()?;
+        let tree = Tree::from_str(xml_str, &opts, &resolvers).ok()?;
         let sz = tree.size();
         let orig_w = sz.width();
         let orig_h = sz.height();
