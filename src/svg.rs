@@ -16,6 +16,19 @@ pub const MAX_SVG_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_SVG_DATA_URI_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SVG_RENDER_DIM: u32 = 1400;
 
+fn pick_installed_family(db: &fontdb::Database, preferred: &[&str]) -> Option<String> {
+    for &want in preferred {
+        if db
+            .faces()
+            .any(|face| face.families.iter().any(|(name, _)| name == want))
+        {
+            return Some(want.to_string());
+        }
+    }
+    db.faces()
+        .find_map(|face| face.families.first().map(|(name, _)| name.clone()))
+}
+
 fn shared_svg_font_resolver() -> &'static FontdbResolver {
     static RESOLVER: OnceLock<FontdbResolver> = OnceLock::new();
     RESOLVER.get_or_init(|| {
@@ -32,6 +45,23 @@ fn shared_svg_font_resolver() -> &'static FontdbResolver {
                 if dir.is_dir() {
                     db.load_fonts_dir(&dir);
                 }
+            }
+            if let Some(sans) =
+                pick_installed_family(&db, &["Noto Sans", "DejaVu Sans", "Liberation Sans"])
+            {
+                db.set_sans_serif_family(sans.clone());
+                db.set_cursive_family(sans.clone());
+                db.set_fantasy_family(sans.clone());
+                let serif =
+                    pick_installed_family(&db, &["Noto Serif", "DejaVu Serif", "Liberation Serif"])
+                        .unwrap_or_else(|| sans.clone());
+                db.set_serif_family(serif);
+                let mono = pick_installed_family(
+                    &db,
+                    &["Noto Sans Mono", "DejaVu Sans Mono", "Liberation Mono"],
+                )
+                .unwrap_or(sans);
+                db.set_monospace_family(mono);
             }
             db
         })
@@ -90,6 +120,7 @@ pub fn render_svg_bytes(data: &[u8], max_dim: u32) -> Option<(DecodedImage, (u32
         let default_data = ImageHrefResolver::default_data_resolver();
         let opts = Options {
             resources_dir: None,
+            font_family: "sans-serif".to_string(),
             max_depth: 256,
             ..Default::default()
         };
@@ -219,5 +250,25 @@ mod tests {
         assert!(render_svg_bytes(&bomb_svgz, 64).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_svg_text_elements_using_installed_system_fonts() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="120" viewBox="0 0 320 120">
+            <rect width="320" height="120" fill="#000000"/>
+            <text x="160" y="76" text-anchor="middle" fill="#ffffff" font-size="40">RenkuOS</text>
+        </svg>"##;
+        let (img, _) = render_svg_bytes(svg, 320).expect("SVG with text must rasterize");
+        let bright_pixels = img
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 180 && px[1] > 180 && px[2] > 180)
+            .count();
+        assert!(
+            bright_pixels > 100,
+            "expected visible rasterized SVG <text> ink pixels, got {bright_pixels}"
+        );
     }
 }
