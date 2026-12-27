@@ -18,7 +18,7 @@ use crate::format::{format_iec_bytes, format_modified_utc};
 use crate::i18n::Catalog;
 use crate::markdown::{MarkdownBlock, parse_markdown};
 use crate::media::{MediaKind, extract_embedded_cover_art, format_short_duration};
-use crate::pdf::{MAX_PDF_RENDER_DIM, PdfRenderOutcome, PdfRenderer};
+use crate::pdf::{MAX_PDF_FILE_BYTES, MAX_PDF_RENDER_DIM, PdfRenderOutcome, PdfRenderer};
 use crate::svg::{self, MAX_SVG_RENDER_DIM};
 use crate::syntax::{HighlightSpan, highlight_document_cancellable, is_known_code_file};
 use crate::table;
@@ -554,20 +554,23 @@ impl ImageProvider {
             return None;
         }
         let raw = read_regular_file_bounded(path, MAX_IMAGE_FILE_BYTES)?;
+        catch_unwind(AssertUnwindSafe(move || {
+            let mut limits = heif_oxide::Limits::default();
+            limits.max_pixels = 16_000_000;
+            limits.max_grid_tiles = 128;
+            limits.max_item_payload_bytes = MAX_IMAGE_FILE_BYTES as usize;
+            limits.max_picture_memory_bytes = 64 * 1024 * 1024;
 
-        let mut limits = heif_oxide::Limits::default();
-        limits.max_pixels = 36_000_000;
-        limits.max_grid_tiles = 256;
-        limits.max_item_payload_bytes = MAX_IMAGE_FILE_BYTES as usize;
-        limits.max_picture_memory_bytes = 256 * 1024 * 1024;
-
-        let decoded = heif_oxide::decode_bytes_with(&raw, &limits).ok()?;
-        let rgba = decoded.to_rgba8();
-        let rgba_img = image::RgbaImage::from_raw(decoded.width, decoded.height, rgba)?;
-        Self::dynamic_image_to_preview(
-            image::DynamicImage::ImageRgba8(rgba_img),
-            "HEIC (heif-oxide)".to_string(),
-        )
+            let decoded = heif_oxide::decode_bytes_with(&raw, &limits).ok()?;
+            let rgba = decoded.to_rgba8();
+            let rgba_img = image::RgbaImage::from_raw(decoded.width, decoded.height, rgba)?;
+            Self::dynamic_image_to_preview(
+                image::DynamicImage::ImageRgba8(rgba_img),
+                "HEIC (heif-oxide)".to_string(),
+            )
+        }))
+        .ok()
+        .flatten()
     }
 
     fn decode_rust_fallback(path: &Path, meta: &FileSummary) -> Option<(DecodedImage, (u32, u32))> {
@@ -641,20 +644,21 @@ impl QuickLookProvider for ImageProvider {
         if cancel.load(Ordering::Acquire) {
             return None;
         }
-        let (decoded, orig_dims) =
-            if let Some(native) = bridge::decode_via_translation_roster(path, MAX_PREVIEW_IMAGE_DIM)
-            {
-                let dims = (native.width, native.height);
-                (native, Some(dims))
-            } else if cancel.load(Ordering::Acquire) {
-                return None;
-            } else if Self::is_heic_candidate(meta) {
-                let (heic_img, dims) = Self::decode_heic_fallback(path, meta)?;
-                (heic_img, Some(dims))
-            } else {
-                let (fallback, dims) = Self::decode_rust_fallback(path, meta)?;
-                (fallback, Some(dims))
-            };
+        let (decoded, orig_dims) = if meta.size_bytes > 0
+            && meta.size_bytes <= MAX_IMAGE_FILE_BYTES
+            && let Some(native) = bridge::decode_via_translation_roster(path, MAX_PREVIEW_IMAGE_DIM)
+        {
+            let dims = (native.width, native.height);
+            (native, Some(dims))
+        } else if cancel.load(Ordering::Acquire) {
+            return None;
+        } else if Self::is_heic_candidate(meta) {
+            let (heic_img, dims) = Self::decode_heic_fallback(path, meta)?;
+            (heic_img, Some(dims))
+        } else {
+            let (fallback, dims) = Self::decode_rust_fallback(path, meta)?;
+            (fallback, Some(dims))
+        };
         if cancel.load(Ordering::Acquire) {
             return None;
         }
@@ -856,7 +860,10 @@ impl QuickLookProvider for PdfProvider {
                     encrypted = matches!(outcome, PdfRenderOutcome::Encrypted);
                     let total_pages = Self::estimate_page_count(path);
                     let clamped = opts.page.min(total_pages.saturating_sub(1));
-                    let native = if encrypted {
+                    let native = if encrypted
+                        || meta.size_bytes == 0
+                        || meta.size_bytes > MAX_PDF_FILE_BYTES
+                    {
                         None
                     } else {
                         bridge::decode_via_translation_roster(path, MAX_PREVIEW_IMAGE_DIM)

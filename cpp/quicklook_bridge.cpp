@@ -35,13 +35,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <fcntl.h>
+#include <memory>
 #include <new>
 #include <set>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 extern "C" {
 
@@ -95,20 +100,27 @@ extract_first_path(const BMessage* msg, std::string& outPath)
 		&& argc > 1) {
 		const char* cwd = nullptr;
 		msg->FindString("cwd", &cwd);
+		bool endOfOpts = false;
 		for (int32 i = 1; i < argc; ++i) {
 			const char* arg = nullptr;
 			if (msg->FindString("argv", i, &arg) != B_OK || arg == nullptr
 				|| arg[0] == '\0') {
 				continue;
 			}
-			if (std::strcmp(arg, "--locale") == 0
-				|| std::strcmp(arg, "--page") == 0
-				|| std::strcmp(arg, "--headless-frames") == 0) {
-				++i;
-				continue;
+			if (!endOfOpts) {
+				if (std::strcmp(arg, "--") == 0) {
+					endOfOpts = true;
+					continue;
+				}
+				if (std::strcmp(arg, "--locale") == 0
+					|| std::strcmp(arg, "--page") == 0
+					|| std::strcmp(arg, "--headless-frames") == 0) {
+					++i;
+					continue;
+				}
+				if (arg[0] == '-')
+					continue;
 			}
-			if (arg[0] == '-')
-				continue;
 			if (arg[0] == '/' || cwd == nullptr || cwd[0] == '\0') {
 				outPath = arg;
 			} else {
@@ -190,9 +202,40 @@ renku_ql_decode_image_bgra(const char* path, uint32_t max_dim,
 		return -1;
 	}
 
-	BFile file(path, B_READ_ONLY);
-	if (file.InitCheck() != B_OK)
+	static constexpr off_t kMaxTranslatorFileBytes = 64LL * 1024LL * 1024LL;
+	int fd = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0)
 		return -2;
+	struct stat st = {};
+	if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)
+		|| st.st_size <= 0 || st.st_size > kMaxTranslatorFileBytes) {
+		::close(fd);
+		return -2;
+	}
+	size_t fileSize = static_cast<size_t>(st.st_size);
+	std::unique_ptr<uint8_t[]> fileBuf(new (std::nothrow) uint8_t[fileSize]);
+	if (!fileBuf) {
+		::close(fd);
+		return -2;
+	}
+	size_t totalRead = 0;
+	while (totalRead < fileSize) {
+		ssize_t n = ::read(fd, fileBuf.get() + totalRead, fileSize - totalRead);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			::close(fd);
+			return -2;
+		}
+		if (n == 0)
+			break;
+		totalRead += static_cast<size_t>(n);
+	}
+	::close(fd);
+	if (totalRead == 0)
+		return -2;
+
+	BMemoryIO file(fileBuf.get(), totalRead);
 
 	BTranslatorRoster* roster = BTranslatorRoster::Default();
 	if (roster == nullptr)
@@ -205,6 +248,7 @@ renku_ql_decode_image_bgra(const char* path, uint32_t max_dim,
 	if (out_format != nullptr && format_cap > 0 && info.name[0] != '\0')
 		strlcpy(out_format, info.name, format_cap);
 
+	file.Seek(0, SEEK_SET);
 	BBitmapStream stream;
 	if (roster->Translate(&file, &info, nullptr, &stream, B_TRANSLATOR_BITMAP) != B_OK)
 		return -5;

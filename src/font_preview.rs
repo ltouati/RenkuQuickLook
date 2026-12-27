@@ -13,8 +13,24 @@ use ttf_parser::{Face, name_id};
 pub const MAX_FONT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_FONT_NAME_CHARS: usize = 256;
 const MAX_SPECIMEN_DRAW_CHARS: usize = 256;
+/// Reject malformed `unitsPerEm` below OpenType's minimum (16) to avoid extreme
+/// glyph scaling factors that trigger OOM/i32-wrap in `fontdue::rasterize`.
+const MIN_FONT_UNITS_PER_EM: u16 = 16;
+/// Hard per-glyph raster bounds checked via `font.metrics()` BEFORE calling
+/// `font.rasterize()` (which allocates `w * h + 3` floats without a cap).
+const MAX_GLYPH_RASTER_DIM: usize = 512;
+const MAX_GLYPH_RASTER_PIXELS: usize = 65_536;
 pub const SPECIMEN_WIDTH: u32 = 960;
 pub const SPECIMEN_HEIGHT: u32 = 620;
+
+#[inline]
+fn is_safe_glyph_raster_bounds(width: usize, height: usize) -> bool {
+    width <= MAX_GLYPH_RASTER_DIM
+        && height <= MAX_GLYPH_RASTER_DIM
+        && width
+            .checked_mul(height)
+            .is_some_and(|pixels| pixels <= MAX_GLYPH_RASTER_PIXELS)
+}
 
 #[derive(Debug, Clone)]
 pub struct FontSpecimen {
@@ -91,12 +107,26 @@ impl SpecimenCanvas {
         let (start_x, baseline_y) = origin;
         let mut pen_x = start_x;
         for ch in text.chars().take(MAX_SPECIMEN_DRAW_CHARS) {
+            // Query cheap outline bounds BEFORE calling `font.rasterize`, which
+            // allocates `vec![0.0f32; w * h + 3]` with no internal cap (QL-C2).
+            let pre = font.metrics(ch, size_px);
+            if !pre.advance_width.is_finite() || pre.advance_width < 0.0 {
+                continue;
+            }
+            if pen_x + pre.advance_width > max_x && pen_x > start_x {
+                break;
+            }
+            if !is_safe_glyph_raster_bounds(pre.width, pre.height) {
+                pen_x += pre.advance_width;
+                continue;
+            }
             let (metrics, bitmap) = font.rasterize(ch, size_px);
             if !metrics.advance_width.is_finite() || metrics.advance_width < 0.0 {
                 continue;
             }
-            if pen_x + metrics.advance_width > max_x && pen_x > start_x {
-                break;
+            if !is_safe_glyph_raster_bounds(metrics.width, metrics.height) {
+                pen_x += metrics.advance_width;
+                continue;
             }
             let gx0 = (pen_x + metrics.xmin as f32).round().clamp(-10_000.0, 10_000.0) as i32;
             let gy0 = (baseline_y - metrics.ymin as f32 - metrics.height as f32)
@@ -141,6 +171,9 @@ pub fn render_font_bytes(data: &[u8], dark_mode: bool) -> Option<FontSpecimen> {
     }
     catch_unwind(AssertUnwindSafe(|| {
         let face = Face::parse(data, 0).ok()?;
+        if face.units_per_em() < MIN_FONT_UNITS_PER_EM {
+            return None;
+        }
         let family = find_name(&face, name_id::TYPOGRAPHIC_FAMILY)
             .or_else(|| find_name(&face, name_id::FAMILY))
             .unwrap_or_else(|| "Font".to_string());
@@ -312,5 +345,44 @@ mod tests {
         );
 
         assert!(render_font_bytes(b"not a valid font file", false).is_none());
+    }
+
+    #[test]
+    fn rejects_tiny_units_per_em_and_oversized_glyph_metrics() {
+        assert!(is_safe_glyph_raster_bounds(64, 64));
+        assert!(!is_safe_glyph_raster_bounds(MAX_GLYPH_RASTER_DIM + 1, 16));
+        assert!(!is_safe_glyph_raster_bounds(16, MAX_GLYPH_RASTER_DIM + 1));
+        assert!(!is_safe_glyph_raster_bounds(300, 300)); // 90_000 > 65_536
+        assert!(!is_safe_glyph_raster_bounds(usize::MAX, 2));
+
+        // Patch a real TTF's `head` table `unitsPerEm` to 1 (< 16) and assert rejection.
+        let Some(font_path) = find_system_ttf() else {
+            return;
+        };
+        let mut crafted = std::fs::read(&font_path).unwrap();
+        if crafted.len() > 12 {
+            let num_tables = u16::from_be_bytes([crafted[4], crafted[5]]) as usize;
+            for t in 0..num_tables {
+                let rec = 12 + t * 16;
+                if rec + 16 <= crafted.len() && &crafted[rec..rec + 4] == b"head" {
+                    let offset = u32::from_be_bytes([
+                        crafted[rec + 8],
+                        crafted[rec + 9],
+                        crafted[rec + 10],
+                        crafted[rec + 11],
+                    ]) as usize;
+                    if offset + 20 <= crafted.len() {
+                        // unitsPerEm lives at head+18 (u16 BE)
+                        crafted[offset + 18] = 0;
+                        crafted[offset + 19] = 1;
+                        assert!(
+                            render_font_bytes(&crafted, false).is_none(),
+                            "font with unitsPerEm < 16 must be rejected before rasterization"
+                        );
+                    }
+                    break;
+                }
+            }
+        }
     }
 }

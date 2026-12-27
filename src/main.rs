@@ -16,7 +16,9 @@ use renku_kit::HaikuTheme;
 use renku_quicklook::i18n::{APP_SIGNATURE, Catalog};
 use renku_quicklook::providers::{PreviewBody, PreviewOptions, QuickLookEngine};
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
 fn print_help() {
@@ -165,8 +167,8 @@ fn run_inspect(paths: &[PathBuf]) {
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().collect();
     let mut headless_frames: Option<u32> = None;
     let mut locale_override: Option<String> = None;
     let mut initial_page: usize = 0;
@@ -181,42 +183,55 @@ fn main() {
             i += 1;
             continue;
         }
-        match args[i].as_str() {
-            "--" => {
+        match args[i].to_str() {
+            Some("--") => {
                 end_of_opts = true;
                 i += 1;
             }
-            "-h" | "--help" => {
+            Some("-h" | "--help") => {
                 print_help();
-                return;
+                return ExitCode::SUCCESS;
             }
-            "--inspect" => {
+            Some("--inspect") => {
                 inspect_mode = true;
                 i += 1;
             }
-            "--headless-frames" if i + 1 < args.len() => {
-                headless_frames = Some(args[i + 1].parse::<u32>().unwrap_or(2));
+            Some("--headless-frames") if i + 1 < args.len() => {
+                headless_frames = Some(
+                    args[i + 1]
+                        .to_str()
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(2),
+                );
                 i += 2;
             }
-            "--locale" if i + 1 < args.len() => {
-                locale_override = Some(args[i + 1].clone());
+            Some("--locale") if i + 1 < args.len() => {
+                if let Some(s) = args[i + 1].to_str() {
+                    locale_override = Some(s.to_string());
+                }
                 i += 2;
             }
-            "--page" if i + 1 < args.len() => {
-                initial_page = args[i + 1].parse::<usize>().unwrap_or(1).saturating_sub(1);
+            Some("--page") if i + 1 < args.len() => {
+                initial_page = args[i + 1]
+                    .to_str()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .saturating_sub(1);
                 i += 2;
             }
-            other if !other.starts_with('-') => {
-                positional_paths.push(PathBuf::from(other));
+            Some(other) if other.starts_with('-') => {
                 i += 1;
             }
-            _ => i += 1,
+            _ => {
+                positional_paths.push(PathBuf::from(&args[i]));
+                i += 1;
+            }
         }
     }
 
     if inspect_mode {
         run_inspect(&positional_paths);
-        return;
+        return ExitCode::SUCCESS;
     }
 
     let path = positional_paths
@@ -241,7 +256,7 @@ fn main() {
             Ok(plat) => plat,
             Err(err) => {
                 eprintln!("[renku-quicklook] failed to initialize RenkuPlatform: {err}");
-                std::process::exit(1);
+                return ExitCode::FAILURE;
             }
         }
     };
@@ -281,4 +296,5 @@ fn main() {
         .detach();
     });
     renku_quicklook::media::shutdown_all_media();
+    ExitCode::SUCCESS
 }

@@ -177,7 +177,7 @@ pub fn parse_markdown(input: &str, is_dark: bool, max_blocks: usize) -> Vec<Mark
                     }
                 }
                 Tag::BlockQuote(_) => {
-                    in_blockquote += 1;
+                    in_blockquote = in_blockquote.saturating_add(1);
                     current_runs.clear();
                 }
                 Tag::List(first) => {
@@ -200,7 +200,7 @@ pub fn parse_markdown(input: &str, is_dark: bool, max_blocks: usize) -> Vec<Mark
                     list_item_marker = match list_stack.last_mut() {
                         Some(Some(num)) => {
                             let label = format!("{num}.");
-                            *num += 1;
+                            *num = num.saturating_add(1);
                             label
                         }
                         _ => "•".to_string(),
@@ -229,10 +229,10 @@ pub fn parse_markdown(input: &str, is_dark: bool, max_blocks: usize) -> Vec<Mark
                 Tag::TableCell => {
                     current_cell.clear();
                 }
-                Tag::Strong => flags.bold += 1,
-                Tag::Emphasis => flags.italic += 1,
-                Tag::Strikethrough => flags.strike += 1,
-                Tag::Link { .. } => flags.link += 1,
+                Tag::Strong => flags.bold = flags.bold.saturating_add(1),
+                Tag::Emphasis => flags.italic = flags.italic.saturating_add(1),
+                Tag::Strikethrough => flags.strike = flags.strike.saturating_add(1),
+                Tag::Link { .. } => flags.link = flags.link.saturating_add(1),
                 _ => {}
             },
             Event::End(tag_end) => match tag_end {

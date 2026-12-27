@@ -70,6 +70,10 @@ namespace {
 
 static constexpr uint32_t kMaxCoverArtDim = 512;
 static constexpr uint32_t kMaxVideoEdge = 1024;
+static constexpr uint32_t kMaxDecodedVideoDim = 8192;
+static constexpr uint64_t kMaxRawVideoFrameBytes = 64ULL * 1024ULL * 1024ULL;
+static constexpr uint32_t kMaxAudioChannels = 16;
+static constexpr size_t kMaxRawAudioBufBytes = 4U * 1024U * 1024U;
 static constexpr size_t kDefaultRingSeconds = 2;
 
 static bool
@@ -471,18 +475,26 @@ private:
 		fVideoHeight = decFmt.u.raw_video.display.line_count;
 		fVideoColorSpace = decFmt.u.raw_video.display.format;
 		uint32_t bpp = renku_ql::bytes_per_pixel(static_cast<uint32_t>(fVideoColorSpace));
-		if (bpp == 0 || fVideoWidth == 0 || fVideoHeight == 0)
+		if (bpp == 0 || fVideoWidth == 0 || fVideoHeight == 0
+			|| fVideoWidth > kMaxDecodedVideoDim || fVideoHeight > kMaxDecodedVideoDim) {
 			return false;
-		fVideoStride = std::max<uint32_t>(
-			decFmt.u.raw_video.display.bytes_per_row, fVideoWidth * bpp);
+		}
+		uint64_t minStride = static_cast<uint64_t>(fVideoWidth) * static_cast<uint64_t>(bpp);
+		uint64_t reportedStride = static_cast<uint64_t>(decFmt.u.raw_video.display.bytes_per_row);
+		if (reportedStride > minStride + 4096ULL)
+			return false;
+		uint64_t effectiveStride = std::max<uint64_t>(reportedStride, minStride);
+		uint64_t rawSize = effectiveStride * static_cast<uint64_t>(fVideoHeight);
+		if (rawSize == 0 || rawSize > kMaxRawVideoFrameBytes)
+			return false;
+		fVideoStride = static_cast<uint32_t>(effectiveStride);
 		float fps = decFmt.u.raw_video.field_rate;
 		if (!std::isfinite(fps) || fps <= 0.1f || fps > 240.0f)
 			fps = 24.0f;
 		fVideoFps = fps;
 		fVideoFrameCount = track->CountFrames();
 
-		size_t rawSize = static_cast<size_t>(fVideoStride) * static_cast<size_t>(fVideoHeight);
-		fRawVideoBuf.assign(rawSize, 0);
+		fRawVideoBuf.assign(static_cast<size_t>(rawSize), 0);
 		fStagingBgra.assign(
 			static_cast<size_t>(fMaxVideoDim) * static_cast<size_t>(fMaxVideoDim) * 4U, 0);
 
@@ -511,7 +523,11 @@ private:
 		}
 
 		size_t sampleBytes = renku_ql::pcm_sample_bytes(decFmt.u.raw_audio.format);
-		if (sampleBytes == 0 || decFmt.u.raw_audio.channel_count == 0)
+		if (sampleBytes == 0 || decFmt.u.raw_audio.channel_count == 0
+			|| decFmt.u.raw_audio.channel_count > kMaxAudioChannels) {
+			return false;
+		}
+		if (decFmt.u.raw_audio.buffer_size > kMaxRawAudioBufBytes)
 			return false;
 
 		fAudioFormat = decFmt.u.raw_audio.format;
@@ -521,7 +537,11 @@ private:
 			? static_cast<uint32_t>(rate + 0.5f)
 			: 44100U;
 		fAudioFrameBytes = sampleBytes * static_cast<size_t>(fAudioChannels);
-		fAudioBufSize = std::max<size_t>(decFmt.u.raw_audio.buffer_size, fAudioFrameBytes * 1024);
+		size_t desiredBuf = std::max<size_t>(
+			decFmt.u.raw_audio.buffer_size, fAudioFrameBytes * 1024);
+		fAudioBufSize = std::min<size_t>(desiredBuf, kMaxRawAudioBufBytes);
+		if (fAudioBufSize < fAudioFrameBytes)
+			return false;
 		fRawAudioBuf.assign(fAudioBufSize, 0);
 
 		media_codec_info cinfo = {};
@@ -555,10 +575,18 @@ private:
 		uint32_t dh = decFmt.u.raw_video.display.line_count;
 		uint32_t cs = static_cast<uint32_t>(decFmt.u.raw_video.display.format);
 		uint32_t bpp = renku_ql::bytes_per_pixel(cs);
-		if (bpp == 0 || dw == 0 || dh == 0)
+		if (bpp == 0 || dw == 0 || dh == 0 || dw > 4096 || dh > 4096)
 			return;
-		uint32_t stride = std::max<uint32_t>(decFmt.u.raw_video.display.bytes_per_row, dw * bpp);
-		std::vector<uint8_t> raw(static_cast<size_t>(stride) * static_cast<size_t>(dh), 0);
+		uint64_t minStride = static_cast<uint64_t>(dw) * static_cast<uint64_t>(bpp);
+		uint64_t repStride = static_cast<uint64_t>(decFmt.u.raw_video.display.bytes_per_row);
+		if (repStride > minStride + 4096ULL)
+			return;
+		uint64_t effectiveStride = std::max<uint64_t>(repStride, minStride);
+		uint64_t rawSize = effectiveStride * static_cast<uint64_t>(dh);
+		if (rawSize == 0 || rawSize > kMaxRawVideoFrameBytes)
+			return;
+		uint32_t stride = static_cast<uint32_t>(effectiveStride);
+		std::vector<uint8_t> raw(static_cast<size_t>(rawSize), 0);
 		int64 count = 1;
 		media_header mh = {};
 		if (track->ReadFrames(raw.data(), &count, &mh) != B_OK || count <= 0)

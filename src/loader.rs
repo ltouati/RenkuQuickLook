@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
@@ -21,8 +21,6 @@ pub const MAX_PREFETCH_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_PREFETCH_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum queued low-priority prefetch jobs awaiting idle worker slots.
 const MAX_PREFETCH_QUEUE: usize = 4;
-/// Bounded worker command channel capacity (`async-bounded-channel`).
-const MAX_WORKER_CMD_CAP: usize = 32;
 /// Bounded worker result channel capacity (`async-bounded-channel`).
 const MAX_WORKER_OUT_CAP: usize = 16;
 
@@ -40,10 +38,15 @@ struct PendingJob<Req> {
     cancel: Arc<AtomicBool>,
 }
 
-enum WorkerCmd<Req> {
-    Submit(PendingJob<Req>),
-    Prefetch(PendingJob<Req>),
-    Cancel,
+struct MailboxState<Req> {
+    pending_fg: Option<PendingJob<Req>>,
+    prefetch_queue: VecDeque<PendingJob<Req>>,
+    shutdown: bool,
+}
+
+struct LoaderMailbox<Req> {
+    state: Mutex<MailboxState<Req>>,
+    notify: Condvar,
 }
 
 /// Returns whether `path` is a safe static regular file eligible for idle
@@ -77,6 +80,7 @@ pub fn is_prefetch_eligible_path(path: &Path) -> bool {
             | "opus"
             | "m4a"
             | "aac"
+            | "aiff"
     )
 }
 
@@ -205,16 +209,16 @@ impl<V: Clone> PrefetchCache<V> {
     }
 }
 
-/// Runs preview decoding on a dedicated background worker thread owned via an
-/// `mpsc` command channel so the GPUI UI thread never blocks during slow image,
-/// PDF, RAW, HEIC, or media decodes and the worker can exclusively own `&mut`
-/// decoder state (zero `Mutex`/`Condvar`).
+/// Runs preview decoding on a dedicated background worker thread backed by a
+/// non-blocking latest-request mailbox so the GPUI UI thread NEVER blocks on
+/// `submit()`, even under extreme key-repeat bursts while a slow decode is in
+/// progress, and the worker exclusively owns `&mut` decoder state.
 ///
-/// Burst submissions (e.g. holding `Down` through a folder) coalesce cleanly:
-/// any active decode is signalled via its `AtomicBool` cancel flag, and the
-/// worker drains queued commands to execute only the latest submission.
+/// Burst submissions coalesce cleanly in O(1): any active decode is signalled
+/// via its `AtomicBool` cancel flag, and superseded unstarted jobs are dropped
+/// immediately without filling a blocking command channel.
 pub struct AsyncLoader<Req, Res> {
-    cmd_tx: Option<mpsc::SyncSender<WorkerCmd<Req>>>,
+    mailbox: Arc<LoaderMailbox<Req>>,
     active_cancel: Option<Arc<AtomicBool>>,
     prefetch_cancels: Vec<Arc<AtomicBool>>,
     shutdown: Arc<AtomicBool>,
@@ -229,71 +233,40 @@ impl<Req: Send + 'static, Res: Send + 'static> AsyncLoader<Req, Res> {
         F: FnMut(Req, &AtomicBool) -> Res + Send + 'static,
     {
         let (out_tx, out_rx) = async_channel::bounded(MAX_WORKER_OUT_CAP);
-        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<WorkerCmd<Req>>(MAX_WORKER_CMD_CAP);
+        let out_rx_evict = out_rx.clone();
+        let mailbox = Arc::new(LoaderMailbox {
+            state: Mutex::new(MailboxState {
+                pending_fg: None,
+                prefetch_queue: VecDeque::with_capacity(MAX_PREFETCH_QUEUE),
+                shutdown: false,
+            }),
+            notify: Condvar::new(),
+        });
+        let mailbox_bg = Arc::clone(&mailbox);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
 
         let worker = match std::thread::Builder::new()
             .name("ql-decode-worker".into())
             .spawn(move || {
-                let mut pending_fg: Option<PendingJob<Req>> = None;
-                let mut prefetch_queue: VecDeque<PendingJob<Req>> =
-                    VecDeque::with_capacity(MAX_PREFETCH_QUEUE);
-
-                let apply_cmd = |cmd: WorkerCmd<Req>,
-                                 pending_fg: &mut Option<PendingJob<Req>>,
-                                 prefetch_queue: &mut VecDeque<PendingJob<Req>>| {
-                    match cmd {
-                        WorkerCmd::Submit(job) => {
-                            if let Some(old) = pending_fg.replace(job) {
-                                old.cancel.store(true, Ordering::Release);
-                            }
-                            for queued in prefetch_queue.drain(..) {
-                                queued.cancel.store(true, Ordering::Release);
-                            }
-                        }
-                        WorkerCmd::Prefetch(job) => {
-                            if pending_fg.is_none() && prefetch_queue.len() < MAX_PREFETCH_QUEUE {
-                                prefetch_queue.push_back(job);
-                            } else {
-                                job.cancel.store(true, Ordering::Release);
-                            }
-                        }
-                        WorkerCmd::Cancel => {
-                            if let Some(old) = pending_fg.take() {
-                                old.cancel.store(true, Ordering::Release);
-                            }
-                            for queued in prefetch_queue.drain(..) {
-                                queued.cancel.store(true, Ordering::Release);
-                            }
-                        }
-                    }
-                };
-
                 loop {
-                    if shutdown_bg.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if pending_fg.is_none() && prefetch_queue.is_empty() {
-                        match cmd_rx.recv() {
-                            Ok(cmd) => apply_cmd(cmd, &mut pending_fg, &mut prefetch_queue),
-                            Err(_) => return,
+                    let job = {
+                        let mut st = mailbox_bg.state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if st.shutdown || shutdown_bg.load(Ordering::Acquire) {
+                                return;
+                            }
+                            if let Some(fg) = st.pending_fg.take() {
+                                break fg;
+                            }
+                            if let Some(pf) = st.prefetch_queue.pop_front() {
+                                break pf;
+                            }
+                            st = mailbox_bg
+                                .notify
+                                .wait(st)
+                                .unwrap_or_else(|e| e.into_inner());
                         }
-                    }
-
-                    loop {
-                        match cmd_rx.try_recv() {
-                            Ok(cmd) => apply_cmd(cmd, &mut pending_fg, &mut prefetch_queue),
-                            Err(mpsc::TryRecvError::Empty) => break,
-                            Err(mpsc::TryRecvError::Disconnected) => return,
-                        }
-                    }
-
-                    let Some(job) = pending_fg
-                        .take()
-                        .or_else(|| prefetch_queue.pop_front())
-                    else {
-                        continue;
                     };
 
                     if job.cancel.load(Ordering::Acquire) || shutdown_bg.load(Ordering::Acquire) {
@@ -307,8 +280,10 @@ impl<Req: Send + 'static, Res: Send + 'static> AsyncLoader<Req, Res> {
                             is_prefetch: job.is_prefetch,
                             payload,
                         };
-                        // Non-deadlocking bounded send: retries briefly unless cancelled/shutting down.
-                        for _ in 0..25 {
+                        // Non-blocking delivery: if the bounded output queue is full for an
+                        // active foreground result, evict one oldest unread entry instead of
+                        // dropping the newest foreground frame (QL-H3).
+                        for _ in 0..=MAX_WORKER_OUT_CAP {
                             match out_tx.try_send(msg) {
                                 Ok(()) => break,
                                 Err(async_channel::TrySendError::Full(returned)) => {
@@ -318,8 +293,8 @@ impl<Req: Send + 'static, Res: Send + 'static> AsyncLoader<Req, Res> {
                                     {
                                         break;
                                     }
+                                    let _ = out_rx_evict.try_recv();
                                     msg = returned;
-                                    std::thread::sleep(Duration::from_millis(2));
                                 }
                                 Err(async_channel::TrySendError::Closed(_)) => return,
                             }
@@ -336,7 +311,7 @@ impl<Req: Send + 'static, Res: Send + 'static> AsyncLoader<Req, Res> {
 
         (
             Self {
-                cmd_tx: Some(cmd_tx),
+                mailbox,
                 active_cancel: None,
                 prefetch_cancels: Vec::with_capacity(MAX_PREFETCH_QUEUE),
                 shutdown,
@@ -354,13 +329,20 @@ impl<Req: Send + 'static, Res: Send + 'static> AsyncLoader<Req, Res> {
         self.cancel_inflight_handles();
         let cancel = Arc::new(AtomicBool::new(false));
         self.active_cancel = Some(Arc::clone(&cancel));
-        if let Some(tx) = self.cmd_tx.as_ref() {
-            let _ = tx.send(WorkerCmd::Submit(PendingJob {
+        let mut st = self.mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.shutdown {
+            if let Some(old) = st.pending_fg.replace(PendingJob {
                 generation: req_gen,
                 is_prefetch: false,
                 request,
                 cancel,
-            }));
+            }) {
+                old.cancel.store(true, Ordering::Release);
+            }
+            for queued in st.prefetch_queue.drain(..) {
+                queued.cancel.store(true, Ordering::Release);
+            }
+            self.mailbox.notify.notify_one();
         }
         req_gen
     }
@@ -374,15 +356,21 @@ impl<Req: Send + 'static, Res: Send + 'static> AsyncLoader<Req, Res> {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        self.prefetch_cancels.push(Arc::clone(&cancel));
-        if let Some(tx) = self.cmd_tx.as_ref() {
-            let _ = tx.try_send(WorkerCmd::Prefetch(PendingJob {
-                generation: 0,
-                is_prefetch: true,
-                request,
-                cancel,
-            }));
+        let mut st = self.mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.shutdown
+            || st.pending_fg.is_some()
+            || st.prefetch_queue.len() >= MAX_PREFETCH_QUEUE
+        {
+            return;
         }
+        self.prefetch_cancels.push(Arc::clone(&cancel));
+        st.prefetch_queue.push_back(PendingJob {
+            generation: 0,
+            is_prefetch: true,
+            request,
+            cancel,
+        });
+        self.mailbox.notify.notify_one();
     }
 
     pub fn active_generation(&self) -> u64 {
@@ -392,8 +380,12 @@ impl<Req: Send + 'static, Res: Send + 'static> AsyncLoader<Req, Res> {
     pub fn cancel_current(&mut self) {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.cancel_inflight_handles();
-        if let Some(tx) = self.cmd_tx.as_ref() {
-            let _ = tx.try_send(WorkerCmd::Cancel);
+        let mut st = self.mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = st.pending_fg.take() {
+            old.cancel.store(true, Ordering::Release);
+        }
+        for queued in st.prefetch_queue.drain(..) {
+            queued.cancel.store(true, Ordering::Release);
         }
     }
 }
@@ -413,7 +405,13 @@ impl<Req, Res> Drop for AsyncLoader<Req, Res> {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         self.cancel_inflight_handles();
-        drop(self.cmd_tx.take());
+        {
+            let mut st = self.mailbox.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+            st.pending_fg = None;
+            st.prefetch_queue.clear();
+        }
+        self.mailbox.notify.notify_all();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -713,5 +711,59 @@ mod tests {
         assert!(g2 > g1);
         assert_eq!(out2.generation, g2);
         assert_eq!(out2.payload, 15);
+    }
+
+    #[test]
+    fn rapid_burst_submit_never_blocks_caller_and_full_output_preserves_latest_foreground() {
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let entered_bg = Arc::clone(&entered);
+        let release_bg = Arc::clone(&release);
+
+        let (mut loader, rx) = AsyncLoader::new(move |id: u32, _cancel| {
+            if id == 1 {
+                entered_bg.wait();
+                release_bg.wait();
+            }
+            id
+        });
+
+        let _ = loader.submit(1);
+        entered.wait();
+
+        // Submit 200 requests (> previous sync_channel cap of 32) while worker is
+        // blocked on job 1: must complete non-blockingly in milliseconds.
+        let t0 = std::time::Instant::now();
+        let mut last_gen = 0;
+        for id in 2..=200 {
+            last_gen = loader.submit(id);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "burst submit must never block the UI thread"
+        );
+        release.wait();
+
+        let out = rx.recv_blocking().expect("latest coalesced result must arrive");
+        assert_eq!(out.generation, last_gen);
+        assert_eq!(out.payload, 200);
+
+        // Now fill the output channel completely without draining, then submit a
+        // new foreground job and verify the latest foreground result is NOT dropped.
+        drop(loader);
+        let (mut loader2, rx2) = AsyncLoader::new(move |id: u32, _cancel| id);
+        let mut latest_gen = 0;
+        for id in 1..=(MAX_WORKER_OUT_CAP as u32 + 8) {
+            latest_gen = loader2.submit(id);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        let mut received = Vec::new();
+        while let Ok(item) = rx2.try_recv() {
+            received.push(item);
+        }
+        let last = received.last().expect("must deliver latest foreground result");
+        assert_eq!(last.generation, latest_gen);
+        assert_eq!(last.payload, MAX_WORKER_OUT_CAP as u32 + 8);
     }
 }

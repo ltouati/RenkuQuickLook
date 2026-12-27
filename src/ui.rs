@@ -1069,6 +1069,15 @@ impl QuickLookView {
                 if self.anim_frame_cache.len() < frames.len() {
                     self.anim_frame_cache.resize(frames.len(), None);
                 }
+                // Preserve initial frame 0's GPU handle in the cache before
+                // swapping away so it is reused on loop-around and properly
+                // dropped through `stale_images` on document switch (QL-M3).
+                if self.anim_frame_idx < self.anim_frame_cache.len()
+                    && self.anim_frame_cache[self.anim_frame_idx].is_none()
+                    && let Some(ref cur) = self.rendered_image
+                {
+                    self.anim_frame_cache[self.anim_frame_idx] = Some(Arc::clone(cur));
+                }
                 let next_handle = match self.anim_frame_cache[next_idx].as_ref() {
                     Some(cached) => Some(Arc::clone(cached)),
                     None => {
@@ -2147,6 +2156,10 @@ impl Render for QuickLookView {
         for old in self.stale_images.drain(..) {
             let _ = window.drop_image(old);
         }
+        for old_icon in self.icons.take_evicted() {
+            let _ = window.drop_image(old_icon);
+        }
+        renku_kit::flush_evicted_kit_images(window, cx);
         self.sync_window_title(window);
         let has_existing_doc = self.document.is_some();
         let show_loading = self

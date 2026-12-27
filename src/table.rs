@@ -79,6 +79,7 @@ fn parse_records_bounded(input: &str, delim: char) -> StreamedRecords {
 
     let mut row: Vec<String> = Vec::new();
     let mut row_cols = 0usize;
+    let mut row_has_nonempty = false;
     let mut field = String::new();
     let mut field_nonempty = false;
     let mut chars = stripped.chars().peekable();
@@ -86,9 +87,13 @@ fn parse_records_bounded(input: &str, delim: char) -> StreamedRecords {
 
     let flush_field = |row: &mut Vec<String>,
                        row_cols: &mut usize,
+                       row_has_nonempty: &mut bool,
                        field: &mut String,
                        field_nonempty: &mut bool,
                        keeping_row: bool| {
+        if *field_nonempty {
+            *row_has_nonempty = true;
+        }
         if keeping_row && row.len() < MAX_TABLE_COLS {
             row.push(std::mem::take(field));
         } else {
@@ -102,8 +107,9 @@ fn parse_records_bounded(input: &str, delim: char) -> StreamedRecords {
                       total_records: &mut usize,
                       raw_max_cols: &mut usize,
                       row: &mut Vec<String>,
-                      row_cols: &mut usize| {
-        let is_blank = *row_cols == 1 && row.first().is_some_and(String::is_empty);
+                      row_cols: &mut usize,
+                      row_has_nonempty: &mut bool| {
+        let is_blank = *row_cols == 1 && !*row_has_nonempty;
         if !is_blank && *row_cols > 0 {
             *total_records += 1;
             *raw_max_cols = (*raw_max_cols).max(*row_cols);
@@ -116,6 +122,7 @@ fn parse_records_bounded(input: &str, delim: char) -> StreamedRecords {
             row.clear();
         }
         *row_cols = 0;
+        *row_has_nonempty = false;
     };
 
     while let Some(ch) = chars.next() {
@@ -141,16 +148,51 @@ fn parse_records_bounded(input: &str, delim: char) -> StreamedRecords {
         } else if ch == '"' && !field_nonempty {
             in_quotes = true;
         } else if ch == delim {
-            flush_field(&mut row, &mut row_cols, &mut field, &mut field_nonempty, keeping_row);
+            flush_field(
+                &mut row,
+                &mut row_cols,
+                &mut row_has_nonempty,
+                &mut field,
+                &mut field_nonempty,
+                keeping_row,
+            );
         } else if ch == '\r' {
             if chars.peek() == Some(&'\n') {
                 chars.next();
             }
-            flush_field(&mut row, &mut row_cols, &mut field, &mut field_nonempty, keeping_row);
-            finish_row(&mut kept, &mut total_records, &mut raw_max_cols, &mut row, &mut row_cols);
+            flush_field(
+                &mut row,
+                &mut row_cols,
+                &mut row_has_nonempty,
+                &mut field,
+                &mut field_nonempty,
+                keeping_row,
+            );
+            finish_row(
+                &mut kept,
+                &mut total_records,
+                &mut raw_max_cols,
+                &mut row,
+                &mut row_cols,
+                &mut row_has_nonempty,
+            );
         } else if ch == '\n' {
-            flush_field(&mut row, &mut row_cols, &mut field, &mut field_nonempty, keeping_row);
-            finish_row(&mut kept, &mut total_records, &mut raw_max_cols, &mut row, &mut row_cols);
+            flush_field(
+                &mut row,
+                &mut row_cols,
+                &mut row_has_nonempty,
+                &mut field,
+                &mut field_nonempty,
+                keeping_row,
+            );
+            finish_row(
+                &mut kept,
+                &mut total_records,
+                &mut raw_max_cols,
+                &mut row,
+                &mut row_cols,
+                &mut row_has_nonempty,
+            );
         } else {
             if keeping_cell {
                 field.push(ch);
@@ -161,8 +203,22 @@ fn parse_records_bounded(input: &str, delim: char) -> StreamedRecords {
 
     if field_nonempty || row_cols > 0 {
         let keeping_row = total_records < max_kept_records;
-        flush_field(&mut row, &mut row_cols, &mut field, &mut field_nonempty, keeping_row);
-        finish_row(&mut kept, &mut total_records, &mut raw_max_cols, &mut row, &mut row_cols);
+        flush_field(
+            &mut row,
+            &mut row_cols,
+            &mut row_has_nonempty,
+            &mut field,
+            &mut field_nonempty,
+            keeping_row,
+        );
+        finish_row(
+            &mut kept,
+            &mut total_records,
+            &mut raw_max_cols,
+            &mut row,
+            &mut row_cols,
+            &mut row_has_nonempty,
+        );
     }
 
     StreamedRecords {
@@ -273,6 +329,9 @@ mod tests {
         let mut big = String::from("k,v\n");
         for i in 0..300 {
             big.push_str(&format!("row{i},{i}\n"));
+            if i >= 260 {
+                big.push('\n');
+            }
         }
         let capped = parse_delimited_table(&big, false).expect("capped CSV");
         assert_eq!(capped.rows.len(), MAX_TABLE_ROWS);

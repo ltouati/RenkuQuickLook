@@ -5,16 +5,22 @@
 
 use crate::bridge::{DecodedImage, read_regular_file_bounded};
 use flate2::read::GzDecoder;
+use image::{ImageReader, Limits};
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{FontdbResolver, ImageHrefResolver, Options, Resolvers, Tree, fontdb};
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const MAX_SVG_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_SVG_DATA_URI_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SVG_RENDER_DIM: u32 = 1400;
+const MAX_SVG_DATA_IMAGES: usize = 16;
+const MAX_SVG_DATA_IMAGE_DIM: u32 = 4096;
+const MAX_SVG_DATA_IMAGE_PIXELS: u64 = 8_000_000;
+const MAX_SVG_DATA_IMAGE_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
 
 fn pick_installed_family(db: &fontdb::Database, preferred: &[&str]) -> Option<String> {
     for &want in preferred {
@@ -106,9 +112,44 @@ fn decompress_svg_if_gzipped(data: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> 
     }
 }
 
+/// Validates an embedded SVG `data:` image payload before forwarding to `resvg`:
+/// rejects nested SVGs (`image/svg+xml`, `text/plain`) and pre-validates raster
+/// dimensions via `image::ImageReader::into_dimensions` to block decompression bombs
+/// (e.g. tiny 65535×65535 GIF/PNG payloads).
+fn is_safe_svg_data_image(mime: &str, raw: &[u8]) -> bool {
+    if raw.is_empty() || raw.len() > MAX_SVG_DATA_URI_BYTES {
+        return false;
+    }
+    let mime_base = mime.split(';').next().unwrap_or("").trim();
+    if mime_base.eq_ignore_ascii_case("image/svg+xml")
+        || mime_base.eq_ignore_ascii_case("text/plain")
+        || mime_base.to_ascii_lowercase().contains("svg")
+    {
+        return false;
+    }
+    let mut reader = match ImageReader::new(Cursor::new(raw)).with_guessed_format() {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SVG_DATA_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_SVG_DATA_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_SVG_DATA_IMAGE_ALLOC_BYTES);
+    reader.limits(limits);
+    let Ok((w, h)) = reader.into_dimensions() else {
+        return false;
+    };
+    w > 0
+        && h > 0
+        && w <= MAX_SVG_DATA_IMAGE_DIM
+        && h <= MAX_SVG_DATA_IMAGE_DIM
+        && u64::from(w).saturating_mul(u64::from(h)) <= MAX_SVG_DATA_IMAGE_PIXELS
+}
+
 /// Rasterizes raw SVG or gzip-compressed SVGZ bytes into straight BGRA8.
 /// Disables external/filesystem `<image href="...">` resolution and bounds
-/// both `data:` URIs and `.svgz` gunzip expansion.
+/// both `data:` URIs (nested SVGs, image count, decoded dimensions) and `.svgz`
+/// gunzip expansion.
 pub fn render_svg_bytes(data: &[u8], max_dim: u32) -> Option<(DecodedImage, (u32, u32))> {
     if data.is_empty() || data.len() as u64 > MAX_SVG_FILE_BYTES || max_dim == 0 {
         return None;
@@ -118,6 +159,7 @@ pub fn render_svg_bytes(data: &[u8], max_dim: u32) -> Option<(DecodedImage, (u32
     let clamped_max = max_dim.clamp(64, MAX_SVG_RENDER_DIM);
     catch_unwind(AssertUnwindSafe(|| {
         let default_data = ImageHrefResolver::default_data_resolver();
+        let embedded_count = AtomicUsize::new(0);
         let opts = Options {
             resources_dir: None,
             font_family: "sans-serif".to_string(),
@@ -127,7 +169,10 @@ pub fn render_svg_bytes(data: &[u8], max_dim: u32) -> Option<(DecodedImage, (u32
         let resolvers = Resolvers {
             image_href: ImageHrefResolver {
                 resolve_data: Box::new(move |mime, raw, opts, resolvers| {
-                    if raw.len() > MAX_SVG_DATA_URI_BYTES {
+                    if embedded_count.fetch_add(1, Ordering::Relaxed) >= MAX_SVG_DATA_IMAGES {
+                        return None;
+                    }
+                    if !is_safe_svg_data_image(mime, &raw) {
                         return None;
                     }
                     default_data(mime, raw, opts, resolvers)
@@ -270,5 +315,90 @@ mod tests {
             bright_pixels > 100,
             "expected visible rasterized SVG <text> ink pixels, got {bright_pixels}"
         );
+    }
+
+    fn encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+            let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn blocks_svg_data_uri_decompression_bombs_and_nested_svg_images() {
+        // 1. Crafted 65535x65535 GIF89a header (~42 bytes) embedded as data:image/gif
+        // must be rejected BEFORE resvg attempts a >16 GiB allocation (QL-C1).
+        let mut gif_bomb: Vec<u8> = Vec::new();
+        gif_bomb.extend_from_slice(b"GIF89a");
+        gif_bomb.extend_from_slice(&65535u16.to_le_bytes()); // logical width
+        gif_bomb.extend_from_slice(&65535u16.to_le_bytes()); // logical height
+        gif_bomb.extend_from_slice(&[0x80, 0x00, 0x00]); // GCT flag (2 colors)
+        gif_bomb.extend_from_slice(&[0xff, 0x00, 0x00, 0x00, 0x00, 0x00]); // red, black
+        gif_bomb.push(0x2c); // image descriptor
+        gif_bomb.extend_from_slice(&[0, 0, 0, 0]);
+        gif_bomb.extend_from_slice(&65535u16.to_le_bytes());
+        gif_bomb.extend_from_slice(&65535u16.to_le_bytes());
+        gif_bomb.extend_from_slice(&[0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3b]);
+        assert!(!is_safe_svg_data_image("image/gif", &gif_bomb));
+
+        let bomb_svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+                <rect x="0" y="0" width="64" height="64" fill="#00ff00"/>
+                <image href="data:image/gif;base64,{}" x="0" y="0" width="64" height="64"/>
+            </svg>"##,
+            encode_base64(&gif_bomb)
+        );
+        let (img, _) = render_svg_bytes(bomb_svg.as_bytes(), 64).expect("backdrop must render");
+        let mid = (32 * 64 + 32) * 4;
+        assert!(img.bgra[mid + 1] > 200 && img.bgra[mid + 2] < 20);
+
+        // 2. Nested data:image/svg+xml and text/plain data URIs must be blocked.
+        let nested_inner = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#ff0000"/></svg>"##;
+        assert!(!is_safe_svg_data_image("image/svg+xml", nested_inner));
+        assert!(!is_safe_svg_data_image("text/plain", nested_inner));
+        let nested_svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+                <rect x="0" y="0" width="64" height="64" fill="#00ff00"/>
+                <image href="data:image/svg+xml;base64,{}" x="0" y="0" width="64" height="64"/>
+            </svg>"##,
+            encode_base64(nested_inner)
+        );
+        let (img2, _) = render_svg_bytes(nested_svg.as_bytes(), 64).expect("backdrop must render");
+        assert!(img2.bgra[mid + 1] > 200 && img2.bgra[mid + 2] < 20);
+
+        // 3. Valid small data:image/png still renders properly.
+        let red_png_img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(red_png_img)
+            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+        assert!(is_safe_svg_data_image("image/png", &png_bytes));
+        let valid_svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+                <rect x="0" y="0" width="64" height="64" fill="#00ff00"/>
+                <image href="data:image/png;base64,{}" x="0" y="0" width="64" height="64"/>
+            </svg>"##,
+            encode_base64(&png_bytes)
+        );
+        let (img3, _) = render_svg_bytes(valid_svg.as_bytes(), 64).expect("valid embedded png");
+        assert!(img3.bgra[mid + 2] > 200 && img3.bgra[mid + 1] < 20);
     }
 }
