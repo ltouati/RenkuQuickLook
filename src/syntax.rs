@@ -6,11 +6,17 @@
 
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Color, FontStyle, Theme};
 use syntect::parsing::{SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 use two_face::theme::{EmbeddedLazyThemeSet, EmbeddedThemeName};
+
+/// Maximum single-line byte length fed into `fancy-regex` syntax grammars.
+/// Longer lines (e.g. minified 64 KiB JS/JSON bundles) bypass regex highlighting
+/// and render as a bounded plain-text span to prevent catastrophic backtracking.
+pub const MAX_HIGHLIGHT_LINE_BYTES: usize = 2048;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static THEME_SET: OnceLock<EmbeddedLazyThemeSet> = OnceLock::new();
@@ -146,7 +152,7 @@ pub fn highlight_code_snippet(
             .or_else(|| ss.find_syntax_by_name(token))
             .unwrap_or_else(|| ss.find_syntax_plain_text())
     };
-    let highlighted = highlight_with_syntax(syntax, content, max_lines, is_dark);
+    let highlighted = highlight_with_syntax(syntax, content, max_lines, is_dark, None);
     (highlighted.language_name, highlighted.lines)
 }
 
@@ -157,9 +163,22 @@ pub fn highlight_document(
     max_lines: usize,
     is_dark: bool,
 ) -> HighlightedDocument {
+    let never = AtomicBool::new(false);
+    highlight_document_cancellable(path, content, max_lines, is_dark, &never)
+}
+
+/// Cancellable variant of [`highlight_document`] that checks `cancel` on each
+/// line so worker shutdown and rapid file stepping abort promptly.
+pub fn highlight_document_cancellable(
+    path: &Path,
+    content: &str,
+    max_lines: usize,
+    is_dark: bool,
+    cancel: &AtomicBool,
+) -> HighlightedDocument {
     let first_line = content.lines().next().unwrap_or("");
     let syntax = resolve_syntax(path, first_line);
-    highlight_with_syntax(syntax, content, max_lines, is_dark)
+    highlight_with_syntax(syntax, content, max_lines, is_dark, Some(cancel))
 }
 
 fn highlight_with_syntax(
@@ -167,6 +186,7 @@ fn highlight_with_syntax(
     content: &str,
     max_lines: usize,
     is_dark: bool,
+    cancel: Option<&AtomicBool>,
 ) -> HighlightedDocument {
     let ss = syntax_set();
     let theme = theme_for_mode(is_dark);
@@ -177,11 +197,27 @@ fn highlight_with_syntax(
     let mut total_lines = 0usize;
 
     for raw_line in LinesWithEndings::from(content) {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            break;
+        }
         total_lines += 1;
         if lines.len() >= max_lines {
             continue;
         }
         let mut row_spans: Vec<HighlightSpan> = Vec::new();
+        if raw_line.len() > MAX_HIGHLIGHT_LINE_BYTES {
+            let cut = raw_line.floor_char_boundary(MAX_HIGHLIGHT_LINE_BYTES);
+            let mut text = normalize_display_text(&raw_line[..cut]);
+            text.push('…');
+            row_spans.push(HighlightSpan {
+                text,
+                fg_rgb: fallback_fg,
+                bold: false,
+                italic: false,
+            });
+            lines.push(row_spans);
+            continue;
+        }
         match highlighter.highlight_line(raw_line, ss) {
             Ok(ranges) => {
                 for (style, piece) in ranges {
@@ -249,6 +285,29 @@ mod tests {
             "expected >= 100 syntaxes from two-face, got {}",
             supported_language_count()
         );
+    }
+
+    #[test]
+    fn bypasses_regex_on_huge_minified_lines_and_respects_cancel() {
+        let minified = format!("var a = \"{}\";\n", "x".repeat(65_536));
+        let t0 = std::time::Instant::now();
+        let doc = highlight_document(Path::new("bundle.min.js"), &minified, 100, false);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "minified single line must bypass fancy-regex promptly"
+        );
+        assert_eq!(doc.lines.len(), 1);
+        assert!(doc.lines[0][0].text.ends_with('…'));
+
+        let cancelled = AtomicBool::new(true);
+        let aborted = highlight_document_cancellable(
+            Path::new("main.rs"),
+            "fn a() {}\nfn b() {}\n",
+            100,
+            false,
+            &cancelled,
+        );
+        assert!(aborted.lines.is_empty());
     }
 
     #[test]

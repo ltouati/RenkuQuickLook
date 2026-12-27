@@ -26,9 +26,9 @@ use renku_quicklook::bridge::{
     wait_for_tracker_ipc,
 };
 use renku_quicklook::embed::{
-    EmbedRenderCtx, decoded_to_render_image, muted_panel_text, render_code_lines,
-    render_compact_tool_button, render_down_chevron, render_folder_entries, render_icon_slot,
-    render_loading_stage, render_markdown_document, render_metadata_view,
+    EmbedRenderCtx, decoded_to_render_image, into_render_image, muted_panel_text,
+    render_code_lines, render_compact_tool_button, render_down_chevron, render_folder_entries,
+    render_icon_slot, render_loading_stage, render_markdown_document, render_metadata_view,
     render_pdf_fallback_sheet, render_table_document,
 };
 use renku_quicklook::format::{
@@ -388,12 +388,14 @@ pub struct QuickLookView {
     last_track_travel: f32,
     focus_handle: FocusHandle,
     _ipc_task: Option<gpui::Task<()>>,
+    ipc_thread: Option<std::thread::JoinHandle<()>>,
     ipc: TrackerIpcGuard,
     echo_filter: TrackerSelectionEchoFilter,
     applied_title: String,
     show_source: bool,
     anim_started_at: Instant,
     anim_frame_idx: usize,
+    anim_frame_cache: Vec<Option<Arc<RenderImage>>>,
     auto_play_media: bool,
     media_session: Option<MediaSession>,
     media_controls: MediaControlsState,
@@ -401,6 +403,34 @@ pub struct QuickLookView {
     media_cover_art: Option<Arc<RenderImage>>,
     media_scrub_bounds: (f32, f32),
     media_volume_bounds: (f32, f32),
+}
+
+impl Drop for QuickLookView {
+    fn drop(&mut self) {
+        // Drop `_ipc_task` (closing receiver), remove native IPC semaphore so
+        // `wait_for_tracker_ipc` unblocks immediately, then join the helper thread.
+        self._ipc_task.take();
+        self.ipc.remove_now();
+        if let Some(handle) = self.ipc_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Validates that `path` is a real local filesystem path before handing it to
+/// `/bin/open`, preventing URL/MIME argument confusion.
+fn spawn_system_open_local_path(path: &Path) {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(c) = std::fs::canonicalize(path) {
+        c
+    } else {
+        return;
+    };
+    if !abs.exists() {
+        return;
+    }
+    let _ = Command::new("/bin/open").arg(&abs).spawn();
 }
 
 impl QuickLookView {
@@ -476,9 +506,9 @@ impl QuickLookView {
         // immediately whenever Tracker sends 'qltg', 'qlup', or B_REFS_RECEIVED).
         // Dropping `_ipc_task` when `QuickLookView` drops closes `rx`, causing
         // `tx.is_closed()` to immediately exit the wakeup thread (no `Arc<AtomicBool>`).
-        let _ipc_task = if cfg!(target_os = "haiku") && auto_play_media {
+        let (_ipc_task, ipc_thread) = if cfg!(target_os = "haiku") && auto_play_media {
             let (tx, rx) = async_channel::bounded::<()>(1);
-            let _ = std::thread::Builder::new()
+            let handle = std::thread::Builder::new()
                 .name("ql-ipc-wait".into())
                 .spawn(move || {
                     while !tx.is_closed() {
@@ -490,8 +520,9 @@ impl QuickLookView {
                             let _ = tx.try_send(());
                         }
                     }
-                });
-            Some(cx.spawn(async move |this, cx| {
+                })
+                .ok();
+            let task = cx.spawn(async move |this, cx| {
                 while rx.recv().await.is_ok() {
                     let alive = this
                         .update(cx, |view, cx| {
@@ -502,9 +533,10 @@ impl QuickLookView {
                         break;
                     }
                 }
-            }))
+            });
+            (Some(task), handle)
         } else {
-            None
+            (None, None)
         };
 
         let mut view = Self {
@@ -529,12 +561,14 @@ impl QuickLookView {
             last_track_travel: 240.0,
             focus_handle: cx.focus_handle(),
             _ipc_task,
+            ipc_thread,
             ipc,
             echo_filter: TrackerSelectionEchoFilter::default(),
             applied_title: String::new(),
             show_source: false,
             anim_started_at: Instant::now(),
             anim_frame_idx: 0,
+            anim_frame_cache: Vec::new(),
             auto_play_media,
             media_session: None,
             media_controls: MediaControlsState::new(0),
@@ -713,6 +747,9 @@ impl QuickLookView {
         }
         self.anim_started_at = Instant::now();
         self.anim_frame_idx = 0;
+        for cached_frame in self.anim_frame_cache.drain(..).flatten() {
+            self.stale_images.push(cached_frame);
+        }
         if self.document.as_deref().is_some_and(PreviewDocument::is_animated)
             && let Some(old_anim) = self.rendered_image.take()
         {
@@ -913,7 +950,7 @@ impl QuickLookView {
         renku_quicklook::media::shutdown_all_media();
         let path = self.siblings.current_path();
         if !open_with_app(app_sig, path) {
-            let _ = Command::new("/bin/open").arg(path).spawn();
+            spawn_system_open_local_path(path);
         }
         cx.quit();
     }
@@ -931,6 +968,9 @@ impl QuickLookView {
         let doc = payload.document;
         self.anim_started_at = Instant::now();
         self.anim_frame_idx = 0;
+        for cached_frame in self.anim_frame_cache.drain(..).flatten() {
+            self.stale_images.push(cached_frame);
+        }
         // Release any uncached active animated frame handle before replacing.
         if self.document.as_deref().is_some_and(PreviewDocument::is_animated)
             && let Some(old_anim) = self.rendered_image.take()
@@ -1018,13 +1058,37 @@ impl QuickLookView {
         }
         let elapsed_ms = self.anim_started_at.elapsed().as_millis() as u64;
         let next_idx = frame_index_for_elapsed(delays_ms, elapsed_ms).min(frames.len() - 1);
-        if next_idx != self.anim_frame_idx
-            && let Some(next_handle) = decoded_to_render_image(&frames[next_idx])
-        {
-            if let Some(prev) = self.rendered_image.replace(next_handle) {
-                self.stale_images.push(prev);
+        if next_idx != self.anim_frame_idx {
+            // Cache small animations (<= 24 frames & <= 256x256) to avoid
+            // re-uploading & re-cloning on every loop cycle; larger frames swap
+            // through `stale_images` so GPU atlas stays bounded.
+            let cacheable = frames.len() <= 24
+                && frames[0].width <= 256
+                && frames[0].height <= 256;
+            if cacheable {
+                if self.anim_frame_cache.len() < frames.len() {
+                    self.anim_frame_cache.resize(frames.len(), None);
+                }
+                let next_handle = match self.anim_frame_cache[next_idx].as_ref() {
+                    Some(cached) => Some(Arc::clone(cached)),
+                    None => {
+                        let built = decoded_to_render_image(&frames[next_idx]);
+                        if let Some(ref h) = built {
+                            self.anim_frame_cache[next_idx] = Some(Arc::clone(h));
+                        }
+                        built
+                    }
+                };
+                if let Some(handle) = next_handle {
+                    self.rendered_image = Some(handle);
+                    self.anim_frame_idx = next_idx;
+                }
+            } else if let Some(next_handle) = decoded_to_render_image(&frames[next_idx]) {
+                if let Some(prev) = self.rendered_image.replace(next_handle) {
+                    self.stale_images.push(prev);
+                }
+                self.anim_frame_idx = next_idx;
             }
-            self.anim_frame_idx = next_idx;
         }
     }
 
@@ -1042,12 +1106,13 @@ impl QuickLookView {
         self.media_controls.playing = snap.playing;
         self.media_controls.finished = snap.finished;
 
-        if let Some(frame) = session.take_new_video_frame()
-            && let Some(handle) = decoded_to_render_image(&frame)
-            && let Some((old, _, _)) =
-                self.media_video_frame.replace((handle, frame.width, frame.height))
-        {
-            self.stale_images.push(old);
+        if let Some(frame) = session.take_new_video_frame() {
+            let (w, h) = (frame.width, frame.height);
+            if let Some(handle) = into_render_image(frame)
+                && let Some((old, _, _)) = self.media_video_frame.replace((handle, w, h))
+            {
+                self.stale_images.push(old);
+            }
         }
     }
 
@@ -1194,7 +1259,7 @@ impl QuickLookView {
         self.media_session = None;
         renku_quicklook::media::shutdown_all_media();
         let path = self.siblings.current_path();
-        let _ = Command::new("/bin/open").arg(path).spawn();
+        spawn_system_open_local_path(path);
         cx.quit();
     }
 

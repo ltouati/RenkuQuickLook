@@ -4,12 +4,12 @@
 //! Multi-frame animated GIF and WebP decoding with strict memory/frame caps
 //! and deterministic frame-delay timing.
 
-use crate::bridge::{DecodedImage, rgba_to_bgra_in_place};
+use crate::bridge::{DecodedImage, read_regular_file_bounded, rgba_to_bgra_in_place};
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
-use image::{AnimationDecoder, DynamicImage, Frame};
-use std::fs::File;
-use std::io::{Cursor, Read};
+use image::{AnimationDecoder, DynamicImage, Frame, ImageDecoder, Limits};
+use std::io::Cursor;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +17,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const MAX_ANIMATED_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_ANIMATED_FRAMES: usize = 120;
 pub const MAX_ANIMATED_DIM: u32 = 768;
+/// Hard source dimension cap before decoding animated frames (prevents 16 GiB GIF/WebP bombs).
+pub const MAX_ANIMATED_SOURCE_DIM: u32 = 4096;
+pub const MAX_ANIMATED_SOURCE_PIXELS: u64 = 8_000_000;
+pub const MAX_ANIMATED_FRAME_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_ANIMATED_TOTAL_BYTES: usize = 48 * 1024 * 1024;
 pub const MIN_FRAME_DELAY_MS: u32 = 20;
 pub const DEFAULT_FRAME_DELAY_MS: u32 = 100;
@@ -132,6 +136,22 @@ fn collect_frames(
     })
 }
 
+fn animated_decoder_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_ANIMATED_SOURCE_DIM);
+    limits.max_image_height = Some(MAX_ANIMATED_SOURCE_DIM);
+    limits.max_alloc = Some(MAX_ANIMATED_FRAME_ALLOC_BYTES);
+    limits
+}
+
+fn dimensions_within_animated_budget(w: u32, h: u32) -> bool {
+    w > 0
+        && h > 0
+        && w <= MAX_ANIMATED_SOURCE_DIM
+        && h <= MAX_ANIMATED_SOURCE_DIM
+        && u64::from(w).saturating_mul(u64::from(h)) <= MAX_ANIMATED_SOURCE_PIXELS
+}
+
 /// Decodes a multi-frame GIF or animated WebP into bounded BGRA frames.
 /// Returns `None` for non-animated / single-frame / oversized / corrupt files.
 pub fn decode_animated_image(
@@ -149,26 +169,44 @@ pub fn decode_animated_image(
         return None;
     }
 
-    let mut file = File::open(path).ok()?;
-    let mut raw = Vec::with_capacity(size_bytes as usize);
-    file.by_ref()
-        .take(MAX_ANIMATED_FILE_BYTES + 1)
-        .read_to_end(&mut raw)
-        .ok()?;
-    if raw.len() as u64 > MAX_ANIMATED_FILE_BYTES || cancel.load(Ordering::Acquire) {
+    let raw = read_regular_file_bounded(path, MAX_ANIMATED_FILE_BYTES)?;
+    if cancel.load(Ordering::Acquire) {
         return None;
     }
+    decode_animated_bytes(&raw, is_gif, cancel)
+}
 
-    if is_gif {
-        let decoder = GifDecoder::new(Cursor::new(raw)).ok()?;
-        collect_frames(decoder.into_frames(), "Animated GIF", cancel)
-    } else {
-        let decoder = WebPDecoder::new(Cursor::new(raw)).ok()?;
-        if !decoder.has_animation() {
-            return None;
-        }
-        collect_frames(decoder.into_frames(), "Animated WebP", cancel)
+pub fn decode_animated_bytes(
+    raw: &[u8],
+    is_gif: bool,
+    cancel: &AtomicBool,
+) -> Option<AnimatedSequence> {
+    if raw.is_empty() || (raw.len() as u64) > MAX_ANIMATED_FILE_BYTES || cancel.load(Ordering::Acquire)
+    {
+        return None;
     }
+    catch_unwind(AssertUnwindSafe(|| {
+        let limits = animated_decoder_limits();
+        if is_gif {
+            let mut decoder = GifDecoder::new(Cursor::new(raw)).ok()?;
+            let (w, h) = decoder.dimensions();
+            if !dimensions_within_animated_budget(w, h) {
+                return None;
+            }
+            decoder.set_limits(limits).ok()?;
+            collect_frames(decoder.into_frames(), "Animated GIF", cancel)
+        } else {
+            let mut decoder = WebPDecoder::new(Cursor::new(raw)).ok()?;
+            let (w, h) = decoder.dimensions();
+            if !dimensions_within_animated_budget(w, h) || !decoder.has_animation() {
+                return None;
+            }
+            decoder.set_limits(limits).ok()?;
+            collect_frames(decoder.into_frames(), "Animated WebP", cancel)
+        }
+    }))
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]
@@ -259,5 +297,22 @@ mod tests {
         assert!(decode_animated_image(&static_path, "gif", sbytes.len() as u64, &cancel).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_gif_65535_decompression_bomb_before_allocating_frames() {
+        // Minimal GIF89a header declaring 65535x65535 canvas (16 GiB uncompressed!).
+        let bomb_gif: &[u8] = &[
+            b'G', b'I', b'F', b'8', b'9', b'a', // header
+            0xFF, 0xFF, // logical width = 65535
+            0xFF, 0xFF, // logical height = 65535
+            0x80, 0x00, 0x00, // global color table flag (2 colors)
+            0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, // GCT
+            0x2C, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, // image descriptor
+            0x02, 0x02, 0x44, 0x01, 0x00, // LZW data
+            0x3B, // trailer
+        ];
+        let cancel = AtomicBool::new(false);
+        assert!(decode_animated_bytes(bomb_gif, true, &cancel).is_none());
     }
 }

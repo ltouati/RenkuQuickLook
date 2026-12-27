@@ -11,15 +11,13 @@
 //! - Panic-isolated rasterization against malformed untrusted PDFs.
 //! - Embedded standard-14 fonts and CJK CMaps (zero external C/C++ or system-library dependencies).
 
-use crate::bridge::{DecodedImage, rgba_to_bgra_in_place};
+use crate::bridge::{DecodedImage, read_regular_file_bounded, rgba_to_bgra_in_place};
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::{LoadPdfError, Pdf, PdfVersion};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,6 +29,10 @@ pub const MAX_PDF_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_PDF_RENDER_DIM: u32 = 1400;
 /// Maximum parsed PDF documents retained in memory simultaneously.
 const MAX_CACHED_DOCS: usize = 4;
+/// Maximum total raw PDF document bytes retained across cached `Pdf` instances (96 MiB).
+const MAX_CACHED_DOC_BYTES: usize = 96 * 1024 * 1024;
+/// Maximum byte length decoded from PDF Info metadata fields (Title / Author).
+const MAX_PDF_META_BYTES: usize = 1024;
 /// Maximum rasterized PDF pages retained across cached documents.
 const MAX_CACHED_PAGES: usize = 16;
 /// Maximum total rasterized BGRA bytes retained across all cached PDF pages (64 MiB).
@@ -53,6 +55,7 @@ struct PdfPageKey {
 struct CachedPdfDoc {
     key: PdfCacheKey,
     pdf: Pdf,
+    raw_bytes: usize,
     total_pages: usize,
     version_label: String,
     title: Option<String>,
@@ -77,6 +80,7 @@ struct PdfCacheState {
     max_docs: usize,
     max_pages: usize,
     max_bytes: usize,
+    cached_doc_bytes: usize,
     docs: VecDeque<CachedPdfDoc>,
     pages: VecDeque<CachedPdfPage>,
     stats: PdfCacheStats,
@@ -88,6 +92,7 @@ impl PdfCacheState {
             max_docs: max_docs.max(1),
             max_pages: max_pages.max(1),
             max_bytes,
+            cached_doc_bytes: 0,
             docs: VecDeque::with_capacity(max_docs.max(1)),
             pages: VecDeque::with_capacity(max_pages.max(1)),
             stats: PdfCacheStats::default(),
@@ -106,44 +111,69 @@ impl PdfCacheState {
             {
                 self.docs.push_front(doc);
             }
-            return Ok(self.docs.front().unwrap());
+            return self
+                .docs
+                .front()
+                .ok_or(PdfRenderOutcome::InvalidOrUnsupported);
         }
 
         let Some(bytes) = read_bounded_pdf(path, size_bytes) else {
             return Err(PdfRenderOutcome::InvalidOrUnsupported);
         };
-        let pdf = match Pdf::new(bytes) {
-            Ok(pdf) => pdf,
-            Err(LoadPdfError::Decryption(_)) => return Err(PdfRenderOutcome::Encrypted),
-            Err(LoadPdfError::Invalid) => return Err(PdfRenderOutcome::InvalidOrUnsupported),
-        };
-        let total_pages = pdf.pages().len();
-        let version_label = format_pdf_version(pdf.version());
-        let md = pdf.metadata();
-        let title = md.title.as_deref().and_then(decode_pdf_text_string);
-        let author = md.author.as_deref().and_then(decode_pdf_text_string);
+        let raw_bytes = bytes.len();
+        let parsed = catch_unwind(AssertUnwindSafe(move || match Pdf::new(bytes) {
+            Ok(pdf) => {
+                let total_pages = pdf.pages().len();
+                let version_label = format_pdf_version(pdf.version());
+                let md = pdf.metadata();
+                let title = md.title.as_deref().and_then(decode_pdf_text_string);
+                let author = md.author.as_deref().and_then(decode_pdf_text_string);
+                Ok((pdf, total_pages, version_label, title, author))
+            }
+            Err(LoadPdfError::Decryption(_)) => Err(PdfRenderOutcome::Encrypted),
+            Err(LoadPdfError::Invalid) => Err(PdfRenderOutcome::InvalidOrUnsupported),
+        }))
+        .unwrap_or(Err(PdfRenderOutcome::InvalidOrUnsupported))?;
+
+        let (pdf, total_pages, version_label, title, author) = parsed;
 
         // Invalidate any stale cached pages from an older version of the same path.
         self.invalidate_stale_path(&key.path, key);
 
-        if self.docs.len() >= self.max_docs {
-            self.docs.pop_back();
+        while !self.docs.is_empty()
+            && (self.docs.len() >= self.max_docs
+                || self.cached_doc_bytes.saturating_add(raw_bytes) > MAX_CACHED_DOC_BYTES)
+        {
+            if let Some(evicted) = self.docs.pop_back() {
+                self.cached_doc_bytes = self.cached_doc_bytes.saturating_sub(evicted.raw_bytes);
+            }
         }
+        self.cached_doc_bytes = self.cached_doc_bytes.saturating_add(raw_bytes);
         self.docs.push_front(CachedPdfDoc {
             key: key.clone(),
             pdf,
+            raw_bytes,
             total_pages,
             version_label,
             title,
             author,
         });
         self.stats.doc_loads += 1;
-        Ok(self.docs.front().unwrap())
+        self.docs
+            .front()
+            .ok_or(PdfRenderOutcome::InvalidOrUnsupported)
     }
 
     fn invalidate_stale_path(&mut self, path: &Path, current_key: &PdfCacheKey) {
-        self.docs
-            .retain(|d| d.key.path != path || &d.key == current_key);
+        let mut removed_doc_bytes = 0usize;
+        self.docs.retain(|d| {
+            let keep = d.key.path != path || &d.key == current_key;
+            if !keep {
+                removed_doc_bytes = removed_doc_bytes.saturating_add(d.raw_bytes);
+            }
+            keep
+        });
+        self.cached_doc_bytes = self.cached_doc_bytes.saturating_sub(removed_doc_bytes);
         let mut removed_bytes = 0usize;
         self.pages.retain(|p| {
             let keep = p.key.doc.path != path || &p.key.doc == current_key;
@@ -282,13 +312,10 @@ impl PdfRenderer {
         let Some(doc) = self.cache.docs.front() else {
             return PdfRenderOutcome::InvalidOrUnsupported;
         };
-        let page = &doc.pdf.pages()[page_idx];
-        let (pw, ph) = page.render_dimensions();
-        let Some(scale) = compute_pdf_scale(pw, ph, max_dim) else {
-            return PdfRenderOutcome::InvalidOrUnsupported;
-        };
-
         let rendered = catch_unwind(AssertUnwindSafe(|| {
+            let page = doc.pdf.pages().get(page_idx)?;
+            let (pw, ph) = page.render_dimensions();
+            let scale = compute_pdf_scale(pw, ph, max_dim)?;
             let render_cache = RenderCache::new();
             let interpreter_settings = InterpreterSettings::default();
             let render_settings = RenderSettings::default();
@@ -327,15 +354,9 @@ impl PdfRenderer {
     }
 }
 
-fn read_bounded_pdf(path: &Path, size_hint: u64) -> Option<Vec<u8>> {
-    let mut file = File::open(path).ok()?;
-    let cap = (size_hint as usize).min(MAX_PDF_FILE_BYTES as usize);
-    let mut raw = Vec::with_capacity(cap);
-    file.by_ref()
-        .take(MAX_PDF_FILE_BYTES + 1)
-        .read_to_end(&mut raw)
-        .ok()?;
-    if raw.is_empty() || raw.len() as u64 > MAX_PDF_FILE_BYTES {
+fn read_bounded_pdf(path: &Path, _size_hint: u64) -> Option<Vec<u8>> {
+    let raw = read_regular_file_bounded(path, MAX_PDF_FILE_BYTES)?;
+    if raw.is_empty() {
         return None;
     }
     Some(raw)
@@ -398,10 +419,12 @@ fn format_pdf_version(v: PdfVersion) -> String {
     .to_string()
 }
 
-/// Decodes a PDF info-dictionary string (UTF-16BE BOM or UTF-8/ASCII) cleanly.
+/// Decodes a PDF info-dictionary string (UTF-16BE BOM or UTF-8/ASCII) cleanly,
+/// bounded to `MAX_PDF_META_BYTES` to prevent huge metadata string allocations.
 pub fn decode_pdf_text_string(bytes: &[u8]) -> Option<String> {
-    let decoded = if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
-        let units: Vec<u16> = bytes[2..]
+    let bounded = &bytes[..bytes.len().min(MAX_PDF_META_BYTES)];
+    let decoded = if bounded.len() >= 2 && bounded[0] == 0xFE && bounded[1] == 0xFF {
+        let units: Vec<u16> = bounded[2..]
             .as_chunks::<2>()
             .0
             .iter()
@@ -409,7 +432,7 @@ pub fn decode_pdf_text_string(bytes: &[u8]) -> Option<String> {
             .collect();
         String::from_utf16_lossy(&units)
     } else {
-        String::from_utf8_lossy(bytes).into_owned()
+        String::from_utf8_lossy(bounded).into_owned()
     };
     let trimmed = decoded.trim();
     if trimmed.is_empty() {

@@ -39,6 +39,13 @@ pub fn decoded_to_render_image(decoded: &DecodedImage) -> Option<Arc<RenderImage
     Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
 }
 
+/// Zero-copy conversion consuming an owned `DecodedImage` into a GPUI `RenderImage`
+/// (avoids cloning 2–4 MiB BGRA buffers on every decoded video frame).
+pub fn into_render_image(decoded: DecodedImage) -> Option<Arc<RenderImage>> {
+    let img = RgbaImage::from_raw(decoded.width, decoded.height, decoded.bgra)?;
+    Some(Arc::new(RenderImage::new(smallvec![Frame::new(img)])))
+}
+
 /// Theme-aware secondary panel text color (blends cleanly toward `panel_bg`
 /// in both Light and Dark themes rather than brightening in Dark mode).
 pub fn muted_panel_text(theme: &HaikuTheme) -> u32 {
@@ -337,10 +344,12 @@ pub fn render_inline_runs(
             continue;
         }
 
+        // Group adjacent words into compact ~24-char chunks so GPUI builds
+        // ~4x fewer flex-wrap Divs per paragraph while preserving clean wrapping.
         let mut token = String::new();
         for ch in run.text.chars() {
             token.push(ch);
-            if ch.is_whitespace() {
+            if ch.is_whitespace() && token.len() >= 24 {
                 container = container.child(style_inline_word(
                     std::mem::take(&mut token),
                     run.style,
@@ -381,6 +390,11 @@ pub fn render_markdown_document(
     scrollbar.update_bounds(blocks.len(), visible_blocks);
 
     let start = scrollbar.offset.min(blocks.len());
+    // Viewport-window rendered Markdown blocks (visible + modest buffer) instead
+    // of building GPUI Div trees for every remaining block in the file.
+    let end = start
+        .saturating_add(visible_blocks.saturating_add(16))
+        .min(blocks.len());
     let rule_color = if is_dark { 0x3b3f47 } else { 0xd8dce2 };
     let code_bg = if is_dark { 0x24272e } else { 0xf6f8fa };
     let code_hdr_bg = if is_dark { 0x2d313a } else { 0xebeff4 };
@@ -400,7 +414,7 @@ pub fn render_markdown_document(
         .gap(px(10.0))
         .overflow_hidden();
 
-    for block in &blocks[start..] {
+    for block in &blocks[start..end] {
         match block {
             MarkdownBlock::Heading { level, runs } => {
                 let (sz, show_rule) = match *level {

@@ -9,7 +9,10 @@
 //! - `FolderAndMetadataProvider` (bounded 500-entry directory summary + BFS attrs)
 
 use crate::animated;
-use crate::bridge::{self, DecodedImage, MAX_PREVIEW_IMAGE_DIM, rgba_to_bgra_in_place};
+use crate::bridge::{
+    self, DecodedImage, MAX_PREVIEW_IMAGE_DIM, open_regular_file_nonblocking,
+    read_regular_file_bounded, rgba_to_bgra_in_place,
+};
 use crate::font_preview;
 use crate::format::{format_iec_bytes, format_modified_utc};
 use crate::i18n::Catalog;
@@ -17,14 +20,20 @@ use crate::markdown::{MarkdownBlock, parse_markdown};
 use crate::media::{MediaKind, extract_embedded_cover_art, format_short_duration};
 use crate::pdf::{MAX_PDF_RENDER_DIM, PdfRenderOutcome, PdfRenderer};
 use crate::svg::{self, MAX_SVG_RENDER_DIM};
-use crate::syntax::{HighlightSpan, highlight_document, is_known_code_file};
+use crate::syntax::{HighlightSpan, highlight_document_cancellable, is_known_code_file};
 use crate::table;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use image::{ImageReader, Limits};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Hard cap on decoded source image dimensions for pure-Rust image fallback.
+const MAX_RUST_IMAGE_SOURCE_DIM: u32 = 8192;
+const MAX_RUST_IMAGE_SOURCE_PIXELS: u64 = 32_000_000;
+const MAX_RUST_IMAGE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Hard cap on bytes read into memory for text/source/Markdown previews (64 KiB).
 pub const MAX_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
@@ -320,6 +329,7 @@ pub struct FileSummary {
     pub file_name: String,
     pub ext: String,
     pub is_dir: bool,
+    pub is_regular_file: bool,
     pub size_bytes: u64,
     pub size_label: String,
     pub modified_label: String,
@@ -331,6 +341,8 @@ pub struct FileSummary {
 impl FileSummary {
     pub fn collect(path: &Path) -> Option<Self> {
         let md = std::fs::metadata(path).ok()?;
+        let is_dir = md.is_dir();
+        let is_regular_file = md.is_file();
         let file_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -340,17 +352,22 @@ impl FileSummary {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let size_bytes = if md.is_dir() { 0 } else { md.len() };
+        let size_bytes = if is_regular_file { md.len() } else { 0 };
         let modified_label = md
             .modified()
             .map(format_modified_utc)
             .unwrap_or_else(|_| "—".to_string());
-        let (native_mime, bfs_attrs) = bridge::read_mime_and_bfs_attrs(path);
-        let mime_type = native_mime.unwrap_or_else(|| infer_mime(md.is_dir(), &ext));
+        let (native_mime, bfs_attrs) = if is_dir || is_regular_file {
+            bridge::read_mime_and_bfs_attrs(path)
+        } else {
+            (None, Vec::new())
+        };
+        let mime_type = native_mime.unwrap_or_else(|| infer_mime(is_dir, &ext));
         Some(Self {
             file_name,
             ext,
-            is_dir: md.is_dir(),
+            is_dir,
+            is_regular_file,
             size_bytes,
             size_label: format_iec_bytes(size_bytes),
             modified_label,
@@ -423,7 +440,7 @@ impl QuickLookProvider for SvgProvider {
         opts: PreviewOptions,
         cancel: &AtomicBool,
     ) -> Option<PreviewDocument> {
-        if meta.is_dir || !Self::is_svg(meta) || cancel.load(Ordering::Acquire) {
+        if !meta.is_regular_file || !Self::is_svg(meta) || cancel.load(Ordering::Acquire) {
             return None;
         }
         let (decoded, original_dims) = svg::render_svg_file(path, meta.size_bytes, MAX_SVG_RENDER_DIM)?;
@@ -433,7 +450,7 @@ impl QuickLookProvider for SvgProvider {
 
         // Plain `.svg` gets a bounded XML Source toggle; compressed `.svgz` stays visual-only.
         let (source_lines, truncated, total_lines) = if meta.ext != "svgz" {
-            if let Ok(mut f) = File::open(path) {
+            if let Some(mut f) = open_regular_file_nonblocking(path) {
                 let mut raw = Vec::new();
                 let _ = f.by_ref().take((MAX_TEXT_PREVIEW_BYTES + 1) as u64).read_to_end(&mut raw);
                 let trunc = raw.len() > MAX_TEXT_PREVIEW_BYTES;
@@ -442,7 +459,13 @@ impl QuickLookProvider for SvgProvider {
                 }
                 if !raw.iter().take(256).any(|&b| b == 0) {
                     let text = String::from_utf8_lossy(&raw);
-                    let hl = highlight_document(path, &text, MAX_TEXT_PREVIEW_LINES, opts.dark_mode);
+                    let hl = highlight_document_cancellable(
+                        path,
+                        &text,
+                        MAX_TEXT_PREVIEW_LINES,
+                        opts.dark_mode,
+                        cancel,
+                    );
                     (hl.lines, trunc || hl.total_lines > MAX_TEXT_PREVIEW_LINES, hl.total_lines)
                 } else {
                     (Vec::new(), false, 0)
@@ -530,15 +553,7 @@ impl ImageProvider {
         if meta.size_bytes == 0 || meta.size_bytes > MAX_IMAGE_FILE_BYTES {
             return None;
         }
-        let mut file = File::open(path).ok()?;
-        let mut raw = Vec::with_capacity(meta.size_bytes as usize);
-        file.by_ref()
-            .take(MAX_IMAGE_FILE_BYTES + 1)
-            .read_to_end(&mut raw)
-            .ok()?;
-        if raw.len() as u64 > MAX_IMAGE_FILE_BYTES {
-            return None;
-        }
+        let raw = read_regular_file_bounded(path, MAX_IMAGE_FILE_BYTES)?;
 
         let mut limits = heif_oxide::Limits::default();
         limits.max_pixels = 36_000_000;
@@ -559,8 +574,38 @@ impl ImageProvider {
         if meta.size_bytes == 0 || meta.size_bytes > MAX_IMAGE_FILE_BYTES {
             return None;
         }
-        let img = image::open(path).ok()?;
-        Self::dynamic_image_to_preview(img, meta.ext.to_ascii_uppercase())
+        let raw = read_regular_file_bounded(path, MAX_IMAGE_FILE_BYTES)?;
+        let ext_label = meta.ext.to_ascii_uppercase();
+        catch_unwind(AssertUnwindSafe(move || {
+            let make_limits = || {
+                let mut limits = Limits::default();
+                limits.max_image_width = Some(MAX_RUST_IMAGE_SOURCE_DIM);
+                limits.max_image_height = Some(MAX_RUST_IMAGE_SOURCE_DIM);
+                limits.max_alloc = Some(MAX_RUST_IMAGE_ALLOC_BYTES);
+                limits
+            };
+            let mut dim_reader = ImageReader::new(Cursor::new(&raw))
+                .with_guessed_format()
+                .ok()?;
+            dim_reader.limits(make_limits());
+            let (sw, sh) = dim_reader.into_dimensions().ok()?;
+            if sw == 0
+                || sh == 0
+                || sw > MAX_RUST_IMAGE_SOURCE_DIM
+                || sh > MAX_RUST_IMAGE_SOURCE_DIM
+                || u64::from(sw).saturating_mul(u64::from(sh)) > MAX_RUST_IMAGE_SOURCE_PIXELS
+            {
+                return None;
+            }
+            let mut reader = ImageReader::new(Cursor::new(&raw))
+                .with_guessed_format()
+                .ok()?;
+            reader.limits(make_limits());
+            let img = reader.decode().ok()?;
+            Self::dynamic_image_to_preview(img, ext_label)
+        }))
+        .ok()
+        .flatten()
     }
 }
 
@@ -572,7 +617,7 @@ impl QuickLookProvider for ImageProvider {
         _opts: PreviewOptions,
         cancel: &AtomicBool,
     ) -> Option<PreviewDocument> {
-        if meta.is_dir || !Self::is_image_candidate(meta) || cancel.load(Ordering::Relaxed) {
+        if !meta.is_regular_file || !Self::is_image_candidate(meta) || cancel.load(Ordering::Acquire) {
             return None;
         }
         // Multi-frame GIF / animated WebP decodes directly into an animated frame sequence.
@@ -650,7 +695,7 @@ impl PdfProvider {
         if meta.ext == "pdf" || meta.mime_type == "application/pdf" {
             return true;
         }
-        let Ok(mut f) = File::open(path) else {
+        let Some(mut f) = open_regular_file_nonblocking(path) else {
             return false;
         };
         let mut magic = [0u8; 5];
@@ -728,7 +773,7 @@ impl PdfProvider {
     }
 
     fn estimate_page_count(path: &Path) -> usize {
-        let Ok(mut f) = File::open(path) else {
+        let Some(mut f) = open_regular_file_nonblocking(path) else {
             return 1;
         };
         let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -768,7 +813,7 @@ impl QuickLookProvider for PdfProvider {
         opts: PreviewOptions,
         cancel: &AtomicBool,
     ) -> Option<PreviewDocument> {
-        if meta.is_dir || !Self::is_pdf(path, meta) || cancel.load(Ordering::Relaxed) {
+        if !meta.is_regular_file || !Self::is_pdf(path, meta) || cancel.load(Ordering::Acquire) {
             return None;
         }
 
@@ -877,7 +922,7 @@ impl QuickLookProvider for FontProvider {
         opts: PreviewOptions,
         cancel: &AtomicBool,
     ) -> Option<PreviewDocument> {
-        if meta.is_dir || !Self::is_font(meta) || cancel.load(Ordering::Acquire) {
+        if !meta.is_regular_file || !Self::is_font(meta) || cancel.load(Ordering::Acquire) {
             return None;
         }
         let specimen = font_preview::render_font_file(path, meta.size_bytes, opts.dark_mode)?;
@@ -930,10 +975,10 @@ impl QuickLookProvider for TableProvider {
         opts: PreviewOptions,
         cancel: &AtomicBool,
     ) -> Option<PreviewDocument> {
-        if meta.is_dir || !Self::is_table(meta) || cancel.load(Ordering::Acquire) {
+        if !meta.is_regular_file || !Self::is_table(meta) || cancel.load(Ordering::Acquire) {
             return None;
         }
-        let mut file = File::open(path).ok()?;
+        let mut file = open_regular_file_nonblocking(path)?;
         let mut raw = Vec::with_capacity((meta.size_bytes as usize).min(MAX_TEXT_PREVIEW_BYTES + 1));
         file.by_ref()
             .take((MAX_TEXT_PREVIEW_BYTES + 1) as u64)
@@ -952,7 +997,13 @@ impl QuickLookProvider for TableProvider {
         if cancel.load(Ordering::Acquire) {
             return None;
         }
-        let hl = highlight_document(path, &text, MAX_TEXT_PREVIEW_LINES, opts.dark_mode);
+        let hl = highlight_document_cancellable(
+            path,
+            &text,
+            MAX_TEXT_PREVIEW_LINES,
+            opts.dark_mode,
+            cancel,
+        );
         Some(PreviewDocument {
             path: path.to_path_buf(),
             file_name: meta.file_name.clone(),
@@ -1008,7 +1059,7 @@ impl MediaProvider {
             ("Size".to_string(), meta.size_label.clone()),
         ];
         let mut duration_us: i64 = 0;
-        let Ok(mut f) = File::open(path) else {
+        let Some(mut f) = open_regular_file_nonblocking(path) else {
             return (details, duration_us);
         };
         let mut hdr = [0u8; 64];
@@ -1049,7 +1100,7 @@ impl QuickLookProvider for MediaProvider {
         _opts: PreviewOptions,
         cancel: &AtomicBool,
     ) -> Option<PreviewDocument> {
-        if meta.is_dir || !Self::is_media(meta) || cancel.load(Ordering::Relaxed) {
+        if !meta.is_regular_file || !Self::is_media(meta) || cancel.load(Ordering::Acquire) {
             return None;
         }
         let kind = if Self::is_video(meta) {
@@ -1109,11 +1160,11 @@ impl QuickLookProvider for TextMarkdownProvider {
         opts: PreviewOptions,
         cancel: &AtomicBool,
     ) -> Option<PreviewDocument> {
-        if meta.is_dir || cancel.load(Ordering::Relaxed) {
+        if !meta.is_regular_file || cancel.load(Ordering::Acquire) {
             return None;
         }
 
-        let mut file = File::open(path).ok()?;
+        let mut file = open_regular_file_nonblocking(path)?;
         let mut raw = Vec::with_capacity((meta.size_bytes as usize).min(MAX_TEXT_PREVIEW_BYTES + 1));
         file.by_ref()
             .take((MAX_TEXT_PREVIEW_BYTES + 1) as u64)
@@ -1126,8 +1177,15 @@ impl QuickLookProvider for TextMarkdownProvider {
             return None;
         }
 
-        let first_line = std::str::from_utf8(&raw[..probe_len])
-            .ok()
+        // Trim an incomplete trailing UTF-8 sequence if `probe_len == 4096` landed mid-codepoint.
+        let probe_str = match std::str::from_utf8(&raw[..probe_len]) {
+            Ok(s) => Some(s),
+            Err(err) if err.error_len().is_none() && probe_len < raw.len() => {
+                std::str::from_utf8(&raw[..err.valid_up_to()]).ok()
+            }
+            Err(_) => None,
+        };
+        let first_line = probe_str
             .and_then(|s| s.lines().next())
             .unwrap_or("");
         let looks_text = is_known_code_file(path, first_line)
@@ -1139,7 +1197,7 @@ impl QuickLookProvider for TextMarkdownProvider {
 
         if !looks_text {
             // Heuristic for extensionless files: allow only if >= 90% printable UTF-8.
-            let sample = std::str::from_utf8(&raw[..probe_len]).ok()?;
+            let sample = probe_str?;
             let printable = sample
                 .chars()
                 .filter(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
@@ -1153,11 +1211,17 @@ impl QuickLookProvider for TextMarkdownProvider {
         if truncated {
             raw.truncate(MAX_TEXT_PREVIEW_BYTES);
         }
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             return None;
         }
         let content = String::from_utf8_lossy(&raw);
-        let highlighted = highlight_document(path, &content, MAX_TEXT_PREVIEW_LINES, opts.dark_mode);
+        let highlighted = highlight_document_cancellable(
+            path,
+            &content,
+            MAX_TEXT_PREVIEW_LINES,
+            opts.dark_mode,
+            cancel,
+        );
         let is_markdown = matches!(meta.ext.as_str(), "md" | "markdown")
             || meta.mime_type == "text/markdown";
 
@@ -1211,7 +1275,7 @@ impl QuickLookProvider for FolderAndMetadataProvider {
         _opts: PreviewOptions,
         cancel: &AtomicBool,
     ) -> Option<PreviewDocument> {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Acquire) {
             return None;
         }
         if meta.is_dir {
@@ -1767,6 +1831,28 @@ mod tests {
         assert!(csv_doc.copyable_image(0).is_none());
         assert!(csv_doc.copyable_text(false).contains("Subsystem\tFPS\tCPU"));
         assert!(csv_doc.copyable_text(true).contains("Subsystem,FPS,CPU"));
+
+        // Extensionless UTF-8 file where a 2-byte 'é' straddles byte 4096 must still preview as text.
+        let utf8_path = dir.join("extensionless_notes");
+        let mut utf8_bytes = vec![b'a'; 4095];
+        utf8_bytes.extend_from_slice("é hello world\n".as_bytes());
+        std::fs::write(&utf8_path, &utf8_bytes).unwrap();
+        let utf8_doc = engine.load_preview(&utf8_path, 0, &cancel).expect("utf8 text");
+        assert!(matches!(utf8_doc.body, PreviewBody::Text { .. }));
+
+        // CRIT-03: FIFOs must NEVER block providers or pass prefetch eligibility.
+        #[cfg(target_os = "linux")]
+        {
+            let fifo = dir.join("trap.svg");
+            let status = std::process::Command::new("mkfifo").arg(&fifo).status();
+            if status.is_ok_and(|s| s.success()) {
+                assert!(!crate::loader::is_prefetch_eligible_path(&fifo));
+                let fifo_doc = engine
+                    .load_preview(&fifo, 0, &cancel)
+                    .expect("FIFO falls back immediately to metadata card");
+                assert!(matches!(fifo_doc.body, PreviewBody::Metadata { .. }));
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

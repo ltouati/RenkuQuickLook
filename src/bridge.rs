@@ -4,10 +4,77 @@
 //! Safe Rust FFI bridge to Haiku's `BTranslationRoster`, `BNode`/`BNodeInfo`
 //! BFS attributes, and Tracker `BMessageFilter` IPC (`'qltg'`, `'qlup'`).
 
+use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Maximum decoded image preview edge length (`1024×1024` = 4 MiB BGRA).
 pub const MAX_PREVIEW_IMAGE_DIM: u32 = 1024;
+
+#[cfg(target_os = "haiku")]
+#[inline]
+fn path_to_cbytes(path: &Path) -> &[u8] {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes()
+}
+
+/// Opens a regular file with `O_NONBLOCK` on Unix/Haiku so FIFOs and blocking
+/// device nodes never stall the decode worker thread, then verifies on the
+/// opened file descriptor that the target is a regular file (`is_file()`).
+pub fn open_regular_file_nonblocking(path: &Path) -> Option<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(target_os = "haiku")]
+        const O_NONBLOCK: i32 = 0x0080;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "haiku",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        )))]
+        const O_NONBLOCK: i32 = 0;
+        opts.custom_flags(O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(file)
+}
+
+/// Reads at most `max_bytes` from a verified regular file without blocking on
+/// FIFOs/devices. Returns `None` if the file is non-regular or exceeds `max_bytes`.
+pub fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let file = open_regular_file_nonblocking(path)?;
+    let len = file.metadata().ok()?.len();
+    if len > max_bytes {
+        return None;
+    }
+    let cap = usize::try_from(len.min(max_bytes).min(4 * 1024 * 1024)).unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if (buf.len() as u64) > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
 
 /// Converts packed 4-byte RGBA pixels to BGRA in place for GPUI Blade `RenderImage`.
 pub fn rgba_to_bgra_in_place(pixels: &mut [u8]) {
@@ -87,7 +154,7 @@ pub fn decode_via_translation_roster(path: &Path, max_dim: u32) -> Option<Decode
         use std::ffi::CString;
         use std::os::raw::c_char;
 
-        let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
+        let c_path = CString::new(path_to_cbytes(path)).ok()?;
         let cap = (clamped as usize).checked_mul(clamped as usize)?.checked_mul(4)?;
         let cap_u32 = u32::try_from(cap).ok()?;
         let mut buf = vec![0u8; cap];
@@ -139,7 +206,7 @@ pub fn read_mime_and_bfs_attrs(path: &Path) -> (Option<String>, Vec<(String, Str
         use std::ffi::CString;
         use std::os::raw::c_char;
 
-        let Ok(c_path) = CString::new(path.to_string_lossy().as_bytes()) else {
+        let Ok(c_path) = CString::new(path_to_cbytes(path)) else {
             return (None, Vec::new());
         };
         let mut mime_buf = [0u8; 256];
@@ -164,7 +231,7 @@ pub fn read_mime_and_bfs_attrs(path: &Path) -> (Option<String>, Vec<(String, Str
         let attrs_end = attrs_buf.iter().position(|&b| b == 0).unwrap_or(attrs_buf.len());
         let raw_attrs = String::from_utf8_lossy(&attrs_buf[..attrs_end]);
         let attrs = parse_attr_lines(&raw_attrs);
-        return (mime, attrs);
+        (mime, attrs)
     }
     #[cfg(not(target_os = "haiku"))]
     {
@@ -188,16 +255,30 @@ pub fn parse_attr_lines(raw: &str) -> Vec<(String, String)> {
 
 /// RAII guard for the live Tracker IPC `BMessageFilter` on `be_app`.
 pub struct TrackerIpcGuard {
-    _private: (),
+    removed: bool,
 }
 
 impl TrackerIpcGuard {
     pub fn install() -> Self {
         #[cfg(target_os = "haiku")]
+        // SAFETY: Installs the process-global Tracker IPC filter on the live `be_app`.
         unsafe {
             let _ = sys::renku_ql_ipc_install();
         }
-        Self { _private: () }
+        Self { removed: false }
+    }
+
+    /// Idempotently removes the native IPC filter and deletes the IPC semaphore
+    /// so any blocked `wait_for_tracker_ipc` thread wakes and exits immediately.
+    pub fn remove_now(&mut self) {
+        if !self.removed {
+            self.removed = true;
+            #[cfg(target_os = "haiku")]
+            // SAFETY: Safe to call once when tearing down the IPC filter.
+            unsafe {
+                sys::renku_ql_ipc_remove();
+            }
+        }
     }
 
     pub fn poll(&self) -> Option<TrackerIpcEvent> {
@@ -235,10 +316,7 @@ impl TrackerIpcGuard {
 
 impl Drop for TrackerIpcGuard {
     fn drop(&mut self) {
-        #[cfg(target_os = "haiku")]
-        unsafe {
-            sys::renku_ql_ipc_remove();
-        }
+        self.remove_now();
     }
 }
 
@@ -248,6 +326,8 @@ impl Drop for TrackerIpcGuard {
 pub fn wait_for_tracker_ipc(timeout_ms: u32) -> i32 {
     #[cfg(target_os = "haiku")]
     {
+        // SAFETY: `renku_ql_ipc_wait` acquires the atomic `sIpcSem` with `B_RELATIVE_TIMEOUT`
+        // and returns `-1` cleanly once `renku_ql_ipc_remove` has run.
         unsafe { sys::renku_ql_ipc_wait(timeout_ms) }
     }
     #[cfg(not(target_os = "haiku"))]
@@ -264,7 +344,7 @@ pub fn select_in_tracker(path: &Path) -> bool {
     #[cfg(target_os = "haiku")]
     {
         use std::ffi::CString;
-        let Ok(c_path) = CString::new(path.to_string_lossy().as_bytes()) else {
+        let Ok(c_path) = CString::new(path_to_cbytes(path)) else {
             return false;
         };
         // SAFETY: `c_path` is a valid NUL-terminated string for the duration of the call.
@@ -312,7 +392,7 @@ pub fn list_supporting_apps(path: &Path) -> Vec<SupportingApp> {
         use std::ffi::CString;
         use std::os::raw::c_char;
 
-        let Ok(c_path) = CString::new(path.to_string_lossy().as_bytes()) else {
+        let Ok(c_path) = CString::new(path_to_cbytes(path)) else {
             return Vec::new();
         };
         let mut buf = vec![0u8; 4096];
@@ -329,7 +409,7 @@ pub fn list_supporting_apps(path: &Path) -> Vec<SupportingApp> {
         }
         let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
         let text = String::from_utf8_lossy(&buf[..end]);
-        return parse_supporting_apps(&text);
+        parse_supporting_apps(&text)
     }
     #[cfg(not(target_os = "haiku"))]
     {
@@ -345,7 +425,7 @@ pub fn open_with_app(app_sig: &str, file_path: &Path) -> bool {
         use std::ffi::CString;
         let (Ok(csig), Ok(cpath)) = (
             CString::new(app_sig.as_bytes()),
-            CString::new(file_path.to_string_lossy().as_bytes()),
+            CString::new(path_to_cbytes(file_path)),
         ) else {
             return false;
         };

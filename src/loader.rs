@@ -21,6 +21,10 @@ pub const MAX_PREFETCH_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_PREFETCH_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum queued low-priority prefetch jobs awaiting idle worker slots.
 const MAX_PREFETCH_QUEUE: usize = 4;
+/// Bounded worker command channel capacity (`async-bounded-channel`).
+const MAX_WORKER_CMD_CAP: usize = 32;
+/// Bounded worker result channel capacity (`async-bounded-channel`).
+const MAX_WORKER_OUT_CAP: usize = 16;
 
 #[derive(Debug)]
 pub struct LoadOutput<Res> {
@@ -42,14 +46,15 @@ enum WorkerCmd<Req> {
     Cancel,
 }
 
-/// Returns whether `path` is a safe static file eligible for idle background
-/// prefetching (skips missing files, directories, files > 16 MiB, and all
-/// audio/video formats so prefetch never opens Media Kit sessions or audio HW).
+/// Returns whether `path` is a safe static regular file eligible for idle
+/// background prefetching (skips missing files, directories, FIFOs/devices,
+/// files > 16 MiB, and all audio/video formats so prefetch never opens Media
+/// Kit sessions, audio HW, or blocking special files).
 pub fn is_prefetch_eligible_path(path: &Path) -> bool {
     let Ok(md) = std::fs::metadata(path) else {
         return false;
     };
-    if md.is_dir() || md.len() > MAX_PREFETCH_FILE_BYTES {
+    if !md.is_file() || md.len() > MAX_PREFETCH_FILE_BYTES {
         return false;
     }
     let ext = path
@@ -209,9 +214,10 @@ impl<V: Clone> PrefetchCache<V> {
 /// any active decode is signalled via its `AtomicBool` cancel flag, and the
 /// worker drains queued commands to execute only the latest submission.
 pub struct AsyncLoader<Req, Res> {
-    cmd_tx: Option<mpsc::Sender<WorkerCmd<Req>>>,
+    cmd_tx: Option<mpsc::SyncSender<WorkerCmd<Req>>>,
     active_cancel: Option<Arc<AtomicBool>>,
     prefetch_cancels: Vec<Arc<AtomicBool>>,
+    shutdown: Arc<AtomicBool>,
     generation: u64,
     worker: Option<JoinHandle<()>>,
     _marker: std::marker::PhantomData<Res>,
@@ -222,10 +228,12 @@ impl<Req: Send + 'static, Res: Send + 'static> AsyncLoader<Req, Res> {
     where
         F: FnMut(Req, &AtomicBool) -> Res + Send + 'static,
     {
-        let (out_tx, out_rx) = async_channel::unbounded();
-        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd<Req>>();
+        let (out_tx, out_rx) = async_channel::bounded(MAX_WORKER_OUT_CAP);
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<WorkerCmd<Req>>(MAX_WORKER_CMD_CAP);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
 
-        let worker = std::thread::Builder::new()
+        let worker = match std::thread::Builder::new()
             .name("ql-decode-worker".into())
             .spawn(move || {
                 let mut pending_fg: Option<PendingJob<Req>> = None;
@@ -263,6 +271,9 @@ impl<Req: Send + 'static, Res: Send + 'static> AsyncLoader<Req, Res> {
                 };
 
                 loop {
+                    if shutdown_bg.load(Ordering::Acquire) {
+                        return;
+                    }
                     if pending_fg.is_none() && prefetch_queue.is_empty() {
                         match cmd_rx.recv() {
                             Ok(cmd) => apply_cmd(cmd, &mut pending_fg, &mut prefetch_queue),
@@ -285,27 +296,50 @@ impl<Req: Send + 'static, Res: Send + 'static> AsyncLoader<Req, Res> {
                         continue;
                     };
 
-                    if job.cancel.load(Ordering::Acquire) {
+                    if job.cancel.load(Ordering::Acquire) || shutdown_bg.load(Ordering::Acquire) {
                         continue;
                     }
 
                     let payload = worker_fn(job.request, &job.cancel);
-                    if !job.cancel.load(Ordering::Acquire) {
-                        let _ = out_tx.send_blocking(LoadOutput {
+                    if !job.cancel.load(Ordering::Acquire) && !shutdown_bg.load(Ordering::Acquire) {
+                        let mut msg = LoadOutput {
                             generation: job.generation,
                             is_prefetch: job.is_prefetch,
                             payload,
-                        });
+                        };
+                        // Non-deadlocking bounded send: retries briefly unless cancelled/shutting down.
+                        for _ in 0..25 {
+                            match out_tx.try_send(msg) {
+                                Ok(()) => break,
+                                Err(async_channel::TrySendError::Full(returned)) => {
+                                    if job.is_prefetch
+                                        || job.cancel.load(Ordering::Acquire)
+                                        || shutdown_bg.load(Ordering::Acquire)
+                                    {
+                                        break;
+                                    }
+                                    msg = returned;
+                                    std::thread::sleep(Duration::from_millis(2));
+                                }
+                                Err(async_channel::TrySendError::Closed(_)) => return,
+                            }
+                        }
                     }
                 }
-            })
-            .ok();
+            }) {
+            Ok(h) => Some(h),
+            Err(err) => {
+                eprintln!("[renku-quicklook] failed to spawn ql-decode-worker: {err}");
+                None
+            }
+        };
 
         (
             Self {
                 cmd_tx: Some(cmd_tx),
                 active_cancel: None,
                 prefetch_cancels: Vec::with_capacity(MAX_PREFETCH_QUEUE),
+                shutdown,
                 generation: 0,
                 worker,
                 _marker: std::marker::PhantomData,
@@ -342,7 +376,7 @@ impl<Req: Send + 'static, Res: Send + 'static> AsyncLoader<Req, Res> {
         let cancel = Arc::new(AtomicBool::new(false));
         self.prefetch_cancels.push(Arc::clone(&cancel));
         if let Some(tx) = self.cmd_tx.as_ref() {
-            let _ = tx.send(WorkerCmd::Prefetch(PendingJob {
+            let _ = tx.try_send(WorkerCmd::Prefetch(PendingJob {
                 generation: 0,
                 is_prefetch: true,
                 request,
@@ -359,7 +393,7 @@ impl<Req: Send + 'static, Res: Send + 'static> AsyncLoader<Req, Res> {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.cancel_inflight_handles();
         if let Some(tx) = self.cmd_tx.as_ref() {
-            let _ = tx.send(WorkerCmd::Cancel);
+            let _ = tx.try_send(WorkerCmd::Cancel);
         }
     }
 }
@@ -377,6 +411,7 @@ impl<Req, Res> AsyncLoader<Req, Res> {
 
 impl<Req, Res> Drop for AsyncLoader<Req, Res> {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
         self.cancel_inflight_handles();
         drop(self.cmd_tx.take());
         if let Some(handle) = self.worker.take() {

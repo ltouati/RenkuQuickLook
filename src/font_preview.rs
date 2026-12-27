@@ -4,15 +4,15 @@
 //! Pure-Rust TrueType / OpenType (`.ttf` / `.otf`) font metadata inspector
 //! and multi-size typographic specimen rasterizer powered by `ttf-parser` & `fontdue`.
 
-use crate::bridge::DecodedImage;
+use crate::bridge::{DecodedImage, read_regular_file_bounded};
 use fontdue::{Font, FontSettings};
-use std::fs::File;
-use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use ttf_parser::{Face, name_id};
 
 pub const MAX_FONT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_FONT_NAME_CHARS: usize = 256;
+const MAX_SPECIMEN_DRAW_CHARS: usize = 256;
 pub const SPECIMEN_WIDTH: u32 = 960;
 pub const SPECIMEN_HEIGHT: u32 = 620;
 
@@ -28,6 +28,7 @@ pub struct FontSpecimen {
 fn find_name(face: &Face<'_>, id: u16) -> Option<String> {
     face.names()
         .into_iter()
+        .take(512)
         .filter(|n| n.name_id == id)
         .find_map(|n| {
             let s = n.to_string()?;
@@ -35,7 +36,7 @@ fn find_name(face: &Face<'_>, id: u16) -> Option<String> {
             if trimmed.is_empty() {
                 None
             } else {
-                Some(trimmed.to_string())
+                Some(trimmed.chars().take(MAX_FONT_NAME_CHARS).collect())
             }
         })
 }
@@ -89,17 +90,32 @@ impl SpecimenCanvas {
     ) {
         let (start_x, baseline_y) = origin;
         let mut pen_x = start_x;
-        for ch in text.chars() {
+        for ch in text.chars().take(MAX_SPECIMEN_DRAW_CHARS) {
             let (metrics, bitmap) = font.rasterize(ch, size_px);
+            if !metrics.advance_width.is_finite() || metrics.advance_width < 0.0 {
+                continue;
+            }
             if pen_x + metrics.advance_width > max_x && pen_x > start_x {
                 break;
             }
-            let gx0 = (pen_x + metrics.xmin as f32).round() as i32;
-            let gy0 = (baseline_y - metrics.ymin as f32 - metrics.height as f32).round() as i32;
+            let gx0 = (pen_x + metrics.xmin as f32).round().clamp(-10_000.0, 10_000.0) as i32;
+            let gy0 = (baseline_y - metrics.ymin as f32 - metrics.height as f32)
+                .round()
+                .clamp(-10_000.0, 10_000.0) as i32;
+            if metrics.width.checked_mul(metrics.height) != Some(bitmap.len()) {
+                pen_x += metrics.advance_width;
+                continue;
+            }
             for row in 0..metrics.height {
+                let Some(py) = gy0.checked_add(i32::try_from(row).unwrap_or(i32::MAX)) else {
+                    continue;
+                };
                 for col in 0..metrics.width {
+                    let Some(px) = gx0.checked_add(i32::try_from(col).unwrap_or(i32::MAX)) else {
+                        continue;
+                    };
                     let cov = bitmap[row * metrics.width + col];
-                    self.blend_pixel(gx0 + col as i32, gy0 + row as i32, fg, cov);
+                    self.blend_pixel(px, py, fg, cov);
                 }
             }
             pen_x += metrics.advance_width;
@@ -229,15 +245,7 @@ pub fn render_font_file(path: &Path, size_bytes: u64, dark_mode: bool) -> Option
     if size_bytes == 0 || size_bytes > MAX_FONT_FILE_BYTES {
         return None;
     }
-    let mut file = File::open(path).ok()?;
-    let mut buf = Vec::with_capacity(size_bytes as usize);
-    file.by_ref()
-        .take(MAX_FONT_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() as u64 > MAX_FONT_FILE_BYTES {
-        return None;
-    }
+    let buf = read_regular_file_bounded(path, MAX_FONT_FILE_BYTES)?;
     render_font_bytes(&buf, dark_mode)
 }
 

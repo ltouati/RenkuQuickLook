@@ -58,17 +58,20 @@ fn run_inspect(paths: &[PathBuf]) {
                             ),
                         )
                     }
-                    PreviewBody::AnimatedImage { frames, original_dims, .. } => (
-                        "ANIM",
-                        format!(
-                            "{} frames, orig {}x{}, frame0={}x{}",
-                            frames.len(),
-                            original_dims.0,
-                            original_dims.1,
-                            frames[0].width,
-                            frames[0].height
-                        ),
-                    ),
+                    PreviewBody::AnimatedImage { frames, original_dims, .. } => {
+                        let (fw, fh) = frames.first().map(|f| (f.width, f.height)).unwrap_or((0, 0));
+                        (
+                            "ANIM",
+                            format!(
+                                "{} frames, orig {}x{}, frame0={}x{}",
+                                frames.len(),
+                                original_dims.0,
+                                original_dims.1,
+                                fw,
+                                fh
+                            ),
+                        )
+                    }
                     PreviewBody::Svg { image, original_dims, source_lines, .. } => (
                         "SVG",
                         format!(
@@ -171,8 +174,18 @@ fn main() {
     let mut positional_paths: Vec<PathBuf> = Vec::new();
 
     let mut i = 1;
+    let mut end_of_opts = false;
     while i < args.len() {
+        if end_of_opts {
+            positional_paths.push(PathBuf::from(&args[i]));
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                end_of_opts = true;
+                i += 1;
+            }
             "-h" | "--help" => {
                 print_help();
                 return;
@@ -224,7 +237,13 @@ fn main() {
     let platform = if let Some(frames) = headless_frames {
         RenkuPlatform::new_headless(frames)
     } else {
-        RenkuPlatform::new(APP_SIGNATURE).expect("failed to initialize RenkuPlatform")
+        match RenkuPlatform::new(APP_SIGNATURE) {
+            Ok(plat) => plat,
+            Err(err) => {
+                eprintln!("[renku-quicklook] failed to initialize RenkuPlatform: {err}");
+                std::process::exit(1);
+            }
+        }
     };
 
     let catalog = match locale_override {

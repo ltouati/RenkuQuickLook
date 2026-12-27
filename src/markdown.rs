@@ -9,6 +9,11 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 
 /// Maximum rendered lines inside a single Markdown fenced code block.
 const MAX_CODE_BLOCK_LINES: usize = 120;
+/// Hard caps on Markdown table dimensions to prevent unbounded layout explosion.
+const MAX_MD_TABLE_COLS: usize = 24;
+const MAX_MD_TABLE_ROWS: usize = 128;
+/// Hard cap on inline text characters per block.
+const MAX_BLOCK_INLINE_CHARS: usize = 8192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InlineStyle {
@@ -85,14 +90,27 @@ fn push_run(runs: &mut Vec<InlineRun>, text: &str, style: InlineStyle) {
     if text.is_empty() {
         return;
     }
+    let current_len: usize = runs.iter().map(|r| r.text.len()).sum();
+    if current_len >= MAX_BLOCK_INLINE_CHARS {
+        return;
+    }
+    let remain = MAX_BLOCK_INLINE_CHARS - current_len;
+    let slice = if text.len() > remain {
+        &text[..text.floor_char_boundary(remain)]
+    } else {
+        text
+    };
+    if slice.is_empty() {
+        return;
+    }
     if let Some(last) = runs.last_mut()
         && last.style == style
         && style != InlineStyle::Code
     {
-        last.text.push_str(text);
+        last.text.push_str(slice);
     } else {
         runs.push(InlineRun {
-            text: text.to_string(),
+            text: slice.to_string(),
             style,
         });
     }
@@ -291,10 +309,12 @@ pub fn parse_markdown(input: &str, is_dark: bool, max_blocks: usize) -> Vec<Mark
                     code_lang.clear();
                 }
                 TagEnd::TableCell => {
-                    let cell = current_cell.trim().to_string();
+                    let cell = current_cell.trim().chars().take(256).collect::<String>();
                     if in_table_head {
-                        table_headers.push(cell);
-                    } else {
+                        if table_headers.len() < MAX_MD_TABLE_COLS {
+                            table_headers.push(cell);
+                        }
+                    } else if current_row.len() < MAX_MD_TABLE_COLS {
                         current_row.push(cell);
                     }
                     current_cell.clear();
@@ -303,8 +323,10 @@ pub fn parse_markdown(input: &str, is_dark: bool, max_blocks: usize) -> Vec<Mark
                     in_table_head = false;
                 }
                 TagEnd::TableRow => {
-                    if !current_row.is_empty() {
+                    if !current_row.is_empty() && table_rows.len() < MAX_MD_TABLE_ROWS {
                         table_rows.push(std::mem::take(&mut current_row));
+                    } else {
+                        current_row.clear();
                     }
                 }
                 TagEnd::Table => {

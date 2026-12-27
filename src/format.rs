@@ -147,12 +147,27 @@ impl PanZoomState {
     }
 }
 
+/// Maximum sibling directory entries indexed for `↑`/`↓` stepping so huge
+/// directories (e.g. 50,000 files) never stall the UI thread on startup.
+pub const MAX_SIBLING_ENTRIES: usize = 2000;
+
 /// Formats a file's parent directory concisely for the status bar, abbreviating
 /// `/boot/home` (or `$HOME`) to `~` and omitting the filename already displayed
 /// in the window's title tab.
 pub fn format_status_location(path: &Path) -> String {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(path);
     let raw = dir.to_string_lossy();
+    let home = renku_kit::user_home_dir("/boot/home");
+    let home_s = home.to_string_lossy();
+    if !home_s.is_empty() && home_s != "/" {
+        if raw == home_s {
+            return "~".to_string();
+        }
+        let prefix = format!("{home_s}/");
+        if let Some(rest) = raw.strip_prefix(&prefix) {
+            return format!("~/{rest}");
+        }
+    }
     if raw == "/boot/home" {
         return "~".to_string();
     }
@@ -189,8 +204,13 @@ pub fn format_modified_utc(time: SystemTime) -> String {
 }
 
 pub fn unix_secs_to_utc_minute(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
+    // Clamp extreme timestamps well inside Howard Hinnant's civil-date valid range
+    // (`0001-01-01` .. `9999-12-31`) to avoid signed/unsigned wraparound.
+    const MIN_SECS: i64 = -62_135_596_800;
+    const MAX_SECS: i64 = 253_402_300_799;
+    let clamped = secs.clamp(MIN_SECS, MAX_SECS);
+    let days = clamped.div_euclid(86_400);
+    let rem = clamped.rem_euclid(86_400);
     let hour = rem / 3600;
     let minute = (rem % 3600) / 60;
 
@@ -221,12 +241,15 @@ impl SiblingList {
         if let Some(parent) = target.parent()
             && let Ok(rd) = std::fs::read_dir(parent)
         {
-            for entry in rd.flatten() {
+            for entry in rd.flatten().take(MAX_SIBLING_ENTRIES * 2) {
                 let p = entry.path();
                 if let Some(name) = p.file_name().and_then(|n| n.to_str())
                     && !name.starts_with('.')
                 {
                     entries.push(p);
+                    if entries.len() >= MAX_SIBLING_ENTRIES {
+                        break;
+                    }
                 }
             }
         }

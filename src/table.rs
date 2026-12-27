@@ -61,59 +61,115 @@ fn count_unquoted(line: &str, delim: char) -> usize {
     count
 }
 
-fn parse_records(input: &str, delim: char) -> Vec<Vec<String>> {
+struct StreamedRecords {
+    kept: Vec<Vec<String>>,
+    total_records: usize,
+    raw_max_cols: usize,
+}
+
+/// Streams RFC-4180 CSV/TSV records while bounding memory strictly to
+/// `(MAX_TABLE_ROWS + 1)` stored records and `MAX_TABLE_COLS` stored cells per
+/// row, still counting exact total rows and max columns for the footer badge.
+fn parse_records_bounded(input: &str, delim: char) -> StreamedRecords {
     let stripped = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let mut records: Vec<Vec<String>> = Vec::new();
+    let max_kept_records = MAX_TABLE_ROWS + 1; // 1 header + MAX_TABLE_ROWS data rows
+    let mut kept: Vec<Vec<String>> = Vec::new();
+    let mut total_records = 0usize;
+    let mut raw_max_cols = 0usize;
+
     let mut row: Vec<String> = Vec::new();
+    let mut row_cols = 0usize;
     let mut field = String::new();
+    let mut field_nonempty = false;
     let mut chars = stripped.chars().peekable();
     let mut in_quotes = false;
 
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    field.push('"');
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                field.push(ch);
-            }
-        } else if ch == '"' && field.is_empty() {
-            in_quotes = true;
-        } else if ch == delim {
-            row.push(std::mem::take(&mut field));
-        } else if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-            }
-            row.push(std::mem::take(&mut field));
-            if !(row.len() == 1 && row[0].is_empty()) {
-                records.push(std::mem::take(&mut row));
-            } else {
-                row.clear();
-            }
-        } else if ch == '\n' {
-            row.push(std::mem::take(&mut field));
-            if !(row.len() == 1 && row[0].is_empty()) {
-                records.push(std::mem::take(&mut row));
+    let flush_field = |row: &mut Vec<String>,
+                       row_cols: &mut usize,
+                       field: &mut String,
+                       field_nonempty: &mut bool,
+                       keeping_row: bool| {
+        if keeping_row && row.len() < MAX_TABLE_COLS {
+            row.push(std::mem::take(field));
+        } else {
+            field.clear();
+        }
+        *row_cols += 1;
+        *field_nonempty = false;
+    };
+
+    let finish_row = |kept: &mut Vec<Vec<String>>,
+                      total_records: &mut usize,
+                      raw_max_cols: &mut usize,
+                      row: &mut Vec<String>,
+                      row_cols: &mut usize| {
+        let is_blank = *row_cols == 1 && row.first().is_some_and(String::is_empty);
+        if !is_blank && *row_cols > 0 {
+            *total_records += 1;
+            *raw_max_cols = (*raw_max_cols).max(*row_cols);
+            if kept.len() < max_kept_records {
+                kept.push(std::mem::take(row));
             } else {
                 row.clear();
             }
         } else {
-            field.push(ch);
+            row.clear();
+        }
+        *row_cols = 0;
+    };
+
+    while let Some(ch) = chars.next() {
+        let keeping_row = total_records < max_kept_records;
+        let keeping_cell = keeping_row && row.len() < MAX_TABLE_COLS;
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    if keeping_cell {
+                        field.push('"');
+                    }
+                    field_nonempty = true;
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                if keeping_cell {
+                    field.push(ch);
+                }
+                field_nonempty = true;
+            }
+        } else if ch == '"' && !field_nonempty {
+            in_quotes = true;
+        } else if ch == delim {
+            flush_field(&mut row, &mut row_cols, &mut field, &mut field_nonempty, keeping_row);
+        } else if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            flush_field(&mut row, &mut row_cols, &mut field, &mut field_nonempty, keeping_row);
+            finish_row(&mut kept, &mut total_records, &mut raw_max_cols, &mut row, &mut row_cols);
+        } else if ch == '\n' {
+            flush_field(&mut row, &mut row_cols, &mut field, &mut field_nonempty, keeping_row);
+            finish_row(&mut kept, &mut total_records, &mut raw_max_cols, &mut row, &mut row_cols);
+        } else {
+            if keeping_cell {
+                field.push(ch);
+            }
+            field_nonempty = true;
         }
     }
 
-    if !field.is_empty() || !row.is_empty() {
-        row.push(field);
-        if !(row.len() == 1 && row[0].is_empty()) {
-            records.push(row);
-        }
+    if field_nonempty || row_cols > 0 {
+        let keeping_row = total_records < max_kept_records;
+        flush_field(&mut row, &mut row_cols, &mut field, &mut field_nonempty, keeping_row);
+        finish_row(&mut kept, &mut total_records, &mut raw_max_cols, &mut row, &mut row_cols);
     }
-    records
+
+    StreamedRecords {
+        kept,
+        total_records,
+        raw_max_cols,
+    }
 }
 
 fn looks_numeric(cell: &str) -> bool {
@@ -131,25 +187,23 @@ fn looks_numeric(cell: &str) -> bool {
 /// Parses CSV / TSV text into a bounded structured table with numeric column hints.
 pub fn parse_delimited_table(input: &str, force_tab: bool) -> Option<ParsedTable> {
     let (delimiter, delimiter_label) = detect_delimiter(input, force_tab);
-    let mut records = parse_records(input, delimiter as char);
-    if records.is_empty() {
+    let streamed = parse_records_bounded(input, delimiter as char);
+    if streamed.kept.is_empty() || streamed.raw_max_cols == 0 {
         return None;
     }
 
-    let raw_max_cols = records.iter().map(Vec::len).max().unwrap_or(0);
-    if raw_max_cols == 0 {
-        return None;
-    }
+    let raw_max_cols = streamed.raw_max_cols;
     let col_truncated = raw_max_cols > MAX_TABLE_COLS;
     let cols = raw_max_cols.min(MAX_TABLE_COLS);
 
+    let mut records = streamed.kept;
     let mut headers = records.remove(0);
     headers.truncate(cols);
     while headers.len() < cols {
         headers.push(format!("Col {}", headers.len() + 1));
     }
 
-    let total_rows = records.len();
+    let total_rows = streamed.total_records.saturating_sub(1);
     let row_truncated = total_rows > MAX_TABLE_ROWS;
     records.truncate(MAX_TABLE_ROWS);
     for r in &mut records {

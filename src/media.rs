@@ -6,14 +6,19 @@
 //! state machine, and pure-Rust embedded cover-art extractor (ID3v2 / FLAC).
 
 use crate::bridge::{DecodedImage, rgba_to_bgra_in_place};
-use std::fs::File;
-use std::io::Read;
+use image::{ImageReader, Limits};
+use std::io::{Cursor, Read};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 /// Maximum video frame edge length decoded for Quick Look playback (`1024×576` for 16:9).
 pub const MAX_VIDEO_FRAME_DIM: u32 = 1024;
 /// Maximum embedded album cover edge length (`512×512`).
 pub const MAX_COVER_ART_DIM: u32 = 512;
+/// Maximum raw source dimensions allowed for embedded cover-art decoding.
+const MAX_COVER_SOURCE_DIM: u32 = 4096;
+const MAX_COVER_SOURCE_PIXELS: u64 = 8_000_000;
+const MAX_COVER_DECODE_ALLOC_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum bytes scanned for embedded ID3v2 / FLAC cover art (4 MiB).
 const MAX_COVER_SCAN_BYTES: usize = 4 * 1024 * 1024;
 /// Standard skip interval in microseconds (15 seconds).
@@ -203,9 +208,9 @@ pub fn format_short_duration(us: i64) -> String {
 
 /// Extracts embedded album artwork from an MP3 (ID3v2 `APIC`) or FLAC (`PICTURE`) file.
 pub fn extract_embedded_cover_art(path: &Path) -> Option<DecodedImage> {
-    let mut file = File::open(path).ok()?;
+    let mut file = crate::bridge::open_regular_file_nonblocking(path)?;
     let mut buf = Vec::new();
-    file.by_ref()
+    std::io::Read::by_ref(&mut file)
         .take(MAX_COVER_SCAN_BYTES as u64)
         .read_to_end(&mut buf)
         .ok()?;
@@ -214,25 +219,59 @@ pub fn extract_embedded_cover_art(path: &Path) -> Option<DecodedImage> {
 
 pub fn extract_embedded_cover_art_from_bytes(data: &[u8]) -> Option<DecodedImage> {
     let raw_img = extract_id3v2_apic(data).or_else(|| extract_flac_picture(data))?;
-    let dyn_img = image::load_from_memory(raw_img).ok()?;
-    let resized = if dyn_img.width() > MAX_COVER_ART_DIM || dyn_img.height() > MAX_COVER_ART_DIM {
-        dyn_img.thumbnail(MAX_COVER_ART_DIM, MAX_COVER_ART_DIM)
-    } else {
-        dyn_img
-    };
-    let rgba = resized.to_rgba8();
-    let (width, height) = rgba.dimensions();
-    if width == 0 || height == 0 {
+    if raw_img.is_empty() || raw_img.len() > MAX_COVER_SCAN_BYTES {
         return None;
     }
-    let mut bgra = rgba.into_raw();
-    rgba_to_bgra_in_place(&mut bgra);
-    Some(DecodedImage {
-        width,
-        height,
-        bgra,
-        translator_name: "Embedded Artwork".to_string(),
-    })
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_COVER_SOURCE_DIM);
+        limits.max_image_height = Some(MAX_COVER_SOURCE_DIM);
+        limits.max_alloc = Some(MAX_COVER_DECODE_ALLOC_BYTES);
+
+        let mut reader = ImageReader::new(Cursor::new(raw_img))
+            .with_guessed_format()
+            .ok()?;
+        reader.limits(limits);
+        let (sw, sh) = reader.into_dimensions().ok()?;
+        if sw == 0
+            || sh == 0
+            || sw > MAX_COVER_SOURCE_DIM
+            || sh > MAX_COVER_SOURCE_DIM
+            || u64::from(sw).saturating_mul(u64::from(sh)) > MAX_COVER_SOURCE_PIXELS
+        {
+            return None;
+        }
+        let mut reader = ImageReader::new(Cursor::new(raw_img))
+            .with_guessed_format()
+            .ok()?;
+        let mut limits2 = Limits::default();
+        limits2.max_image_width = Some(MAX_COVER_SOURCE_DIM);
+        limits2.max_image_height = Some(MAX_COVER_SOURCE_DIM);
+        limits2.max_alloc = Some(MAX_COVER_DECODE_ALLOC_BYTES);
+        reader.limits(limits2);
+        let dyn_img = reader.decode().ok()?;
+        let resized =
+            if dyn_img.width() > MAX_COVER_ART_DIM || dyn_img.height() > MAX_COVER_ART_DIM {
+                dyn_img.thumbnail(MAX_COVER_ART_DIM, MAX_COVER_ART_DIM)
+            } else {
+                dyn_img
+            };
+        let rgba = resized.into_rgba8();
+        let (width, height) = rgba.dimensions();
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let mut bgra = rgba.into_raw();
+        rgba_to_bgra_in_place(&mut bgra);
+        Some(DecodedImage {
+            width,
+            height,
+            bgra,
+            translator_name: "Embedded Artwork".to_string(),
+        })
+    }))
+    .ok()
+    .flatten()
 }
 
 fn decode_syncsafe_u32(b: [u8; 4]) -> usize {
@@ -254,17 +293,17 @@ fn extract_id3v2_apic(data: &[u8]) -> Option<&[u8]> {
     let tag_size = decode_syncsafe_u32([data[6], data[7], data[8], data[9]]);
     let tag_end = 10usize.saturating_add(tag_size).min(data.len());
     let mut pos = 10usize;
-    if (flags & 0x40) != 0 && pos + 4 <= tag_end {
+    if (flags & 0x40) != 0 && pos.checked_add(4).is_some_and(|e| e <= tag_end) {
         let ext_len = if major == 4 {
             decode_syncsafe_u32([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
         } else {
-            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize
-                + 4
+            (u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize)
+                .checked_add(4)?
         };
-        pos = pos.saturating_add(ext_len);
+        pos = pos.checked_add(ext_len)?;
     }
 
-    while pos + 10 <= tag_end {
+    while pos.checked_add(10).is_some_and(|e| e <= tag_end) {
         let id = &data[pos..pos + 4];
         if id == [0, 0, 0, 0] {
             break;
@@ -275,11 +314,14 @@ fn extract_id3v2_apic(data: &[u8]) -> Option<&[u8]> {
             u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
                 as usize
         };
-        pos += 10;
-        if frame_size == 0 || pos + frame_size > tag_end {
+        pos = pos.checked_add(10)?;
+        let Some(frame_end) = pos.checked_add(frame_size) else {
+            break;
+        };
+        if frame_size == 0 || frame_end > tag_end {
             break;
         }
-        let body = &data[pos..pos + frame_size];
+        let body = &data[pos..frame_end];
         if id == b"APIC" && body.len() > 4 {
             let encoding = body[0];
             let rest = &body[1..];
@@ -297,15 +339,15 @@ fn extract_id3v2_apic(data: &[u8]) -> Option<&[u8]> {
                     .0
                     .iter()
                     .position(|c| *c == [0, 0])
-                    .map(|idx| idx * 2 + 2)?
+                    .and_then(|idx| idx.checked_mul(2)?.checked_add(2))?
             } else {
-                desc_and_img.iter().position(|&b| b == 0)? + 1
+                desc_and_img.iter().position(|&b| b == 0)?.checked_add(1)?
             };
             if img_offset < desc_and_img.len() {
                 return Some(&desc_and_img[img_offset..]);
             }
         }
-        pos += frame_size;
+        pos = frame_end;
     }
     None
 }
@@ -315,37 +357,41 @@ fn extract_flac_picture(data: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let mut pos = 4usize;
-    while pos + 4 <= data.len() {
+    while pos.checked_add(4).is_some_and(|e| e <= data.len()) {
         let hdr = data[pos];
         let is_last = (hdr & 0x80) != 0;
         let block_type = hdr & 0x7F;
         let len = ((data[pos + 1] as usize) << 16)
             | ((data[pos + 2] as usize) << 8)
             | (data[pos + 3] as usize);
-        pos += 4;
-        if pos + len > data.len() {
+        pos = pos.checked_add(4)?;
+        let Some(block_end) = pos.checked_add(len) else {
+            break;
+        };
+        if block_end > data.len() {
             break;
         }
         if block_type == 6 && len >= 32 {
-            let b = &data[pos..pos + len];
+            let b = &data[pos..block_end];
             let mut off = 4usize; // skip picture_type
             let mime_len = u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]) as usize;
             off = off.checked_add(4)?.checked_add(mime_len)?;
-            if off + 4 > b.len() {
+            if off.checked_add(4).is_none_or(|e| e > b.len()) {
                 return None;
             }
             let desc_len = u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]) as usize;
             off = off.checked_add(4)?.checked_add(desc_len)?.checked_add(16)?;
-            if off + 4 > b.len() {
+            if off.checked_add(4).is_none_or(|e| e > b.len()) {
                 return None;
             }
             let pic_len = u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]) as usize;
-            off += 4;
-            if pic_len > 0 && off + pic_len <= b.len() {
-                return Some(&b[off..off + pic_len]);
+            off = off.checked_add(4)?;
+            let pic_end = off.checked_add(pic_len)?;
+            if pic_len > 0 && pic_end <= b.len() {
+                return Some(&b[off..pic_end]);
             }
         }
-        pos += len;
+        pos = block_end;
         if is_last {
             break;
         }
@@ -386,6 +432,20 @@ mod sys {
         pub frame_height: u32,
     }
 
+    const _: () = {
+        #[cfg(target_pointer_width = "64")]
+        assert!(std::mem::size_of::<RenkuMediaInfo>() == 680);
+        #[cfg(target_pointer_width = "32")]
+        assert!(std::mem::size_of::<RenkuMediaInfo>() == 676);
+        assert!(std::mem::offset_of!(RenkuMediaInfo, duration_us) == 8);
+        assert!(std::mem::offset_of!(RenkuMediaInfo, codec_summary) == 36);
+        assert!(std::mem::offset_of!(RenkuMediaInfo, artist) == 420);
+
+        assert!(std::mem::size_of::<RenkuMediaState>() == 48);
+        assert!(std::mem::offset_of!(RenkuMediaState, playing) == 16);
+        assert!(std::mem::offset_of!(RenkuMediaState, frame_generation) == 32);
+    };
+
     unsafe extern "C" {
         pub fn renku_ql_media_open(
             path: *const c_char,
@@ -425,6 +485,8 @@ mod sys {
 /// `BApplication` / `BMediaRoster` teardown unmaps `BTimeSource`.
 pub fn shutdown_all_media() {
     #[cfg(target_os = "haiku")]
+    // SAFETY: `renku_ql_media_shutdown_all_players` locks the global C++ player
+    // registry and synchronously tears down active `BSoundPlayer` instances.
     unsafe {
         sys::renku_ql_media_shutdown_all_players();
     }
@@ -462,8 +524,9 @@ impl MediaSession {
         #[cfg(target_os = "haiku")]
         {
             use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
 
-            let c_path = CString::new(path.to_string_lossy().as_bytes()).ok()?;
+            let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
             let mut raw_info = sys::RenkuMediaInfo {
                 has_video: 0,
                 has_audio: 0,
@@ -514,6 +577,7 @@ impl MediaSession {
 
     pub fn set_playing(&self, playing: bool) {
         #[cfg(target_os = "haiku")]
+        // SAFETY: `self.handle` is a valid session owned by `self` until `Drop`.
         unsafe {
             sys::renku_ql_media_set_playing(self.handle, i32::from(playing));
         }
@@ -523,6 +587,7 @@ impl MediaSession {
 
     pub fn seek_us(&self, target_us: i64) {
         #[cfg(target_os = "haiku")]
+        // SAFETY: `self.handle` is a valid session owned by `self` until `Drop`.
         unsafe {
             sys::renku_ql_media_seek(self.handle, target_us.max(0));
         }
@@ -531,21 +596,33 @@ impl MediaSession {
     }
 
     pub fn set_volume(&self, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         #[cfg(target_os = "haiku")]
+        // SAFETY: `self.handle` is a valid session owned by `self` until `Drop`.
         unsafe {
-            sys::renku_ql_media_set_volume(self.handle, volume.clamp(0.0, 1.0));
+            sys::renku_ql_media_set_volume(self.handle, clamped);
         }
         #[cfg(not(target_os = "haiku"))]
-        let _ = volume;
+        let _ = clamped;
     }
 
     pub fn set_rate(&self, rate: f32) {
+        let clamped = if rate.is_finite() {
+            rate.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
         #[cfg(target_os = "haiku")]
+        // SAFETY: `self.handle` is a valid session owned by `self` until `Drop`.
         unsafe {
-            sys::renku_ql_media_set_rate(self.handle, rate.clamp(0.5, 2.0));
+            sys::renku_ql_media_set_rate(self.handle, clamped);
         }
         #[cfg(not(target_os = "haiku"))]
-        let _ = rate;
+        let _ = clamped;
     }
 
     pub fn poll_state(&self) -> MediaPlaybackSnapshot {
@@ -662,6 +739,7 @@ impl MediaSession {
 impl Drop for MediaSession {
     fn drop(&mut self) {
         #[cfg(target_os = "haiku")]
+        // SAFETY: `self.handle` was returned by `renku_ql_media_open` and is nulled out once closed.
         unsafe {
             if !self.handle.is_null() {
                 sys::renku_ql_media_close(self.handle);
@@ -768,8 +846,28 @@ mod tests {
         // RGBA (0x20, 0x80, 0xE0, 0xFF) -> BGRA (0xE0, 0x80, 0x20, 0xFF)
         assert_eq!(&cover.bgra[0..4], &[0xE0, 0x80, 0x20, 0xFF]);
 
-        // Truncated/garbage bytes must return None without panicking
+        // Truncated/garbage bytes and u32::MAX overflow sizes must return None without panicking.
         assert!(extract_embedded_cover_art_from_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x05APIC").is_none());
         assert!(extract_embedded_cover_art_from_bytes(b"not an audio tag").is_none());
+
+        // QL-H1: ID3v2.3 frame_size = u32::MAX and ext_len = u32::MAX must not overflow on 32-bit.
+        let overflow_id3 = [
+            b'I', b'D', b'3', 3, 0, 0x40, 0, 0, 0, 40, // flags=ext header
+            0xFF, 0xFF, 0xFF, 0xFF, // ext_len = u32::MAX
+            b'A', b'P', b'I', b'C', 0xFF, 0xFF, 0xFF, 0xFF, 0, 0,
+        ];
+        assert!(extract_id3v2_apic(&overflow_id3).is_none());
+        let overflow_id3_frame = [
+            b'I', b'D', b'3', 3, 0, 0, 0, 0, 0, 30,
+            b'A', b'P', b'I', b'C', 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0,
+        ];
+        assert!(extract_id3v2_apic(&overflow_id3_frame).is_none());
+
+        // QL-H1: FLAC PICTURE pic_len = u32::MAX must not overflow.
+        let mut overflow_flac = Vec::from(&b"fLaC"[..]);
+        overflow_flac.extend_from_slice(&[0x86, 0x00, 0x00, 36]); // last block, type=6, len=36
+        overflow_flac.extend_from_slice(&[0u8; 32]); // picture_type + zero lens + 16B dims
+        overflow_flac.extend_from_slice(&0xFFFF_FFFFu32.to_be_bytes()); // pic_len = u32::MAX
+        assert!(extract_flac_picture(&overflow_flac).is_none());
     }
 }

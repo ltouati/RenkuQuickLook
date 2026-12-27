@@ -3,30 +3,33 @@
 
 //! Pure-Rust bounded SVG / SVGZ vector graphics rasterizer powered by `resvg`.
 
-use crate::bridge::DecodedImage;
+use crate::bridge::{DecodedImage, read_regular_file_bounded};
+use flate2::read::GzDecoder;
 use resvg::tiny_skia::{Pixmap, Transform};
-use resvg::usvg::{Options, Tree, fontdb};
-use std::fs::File;
+use resvg::usvg::{ImageHrefResolver, Options, Tree, fontdb};
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 pub const MAX_SVG_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_SVG_DATA_URI_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SVG_RENDER_DIM: u32 = 1400;
 
 fn shared_svg_fontdb() -> Arc<fontdb::Database> {
     static DB: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
     Arc::clone(DB.get_or_init(|| {
         let mut db = fontdb::Database::new();
+        let user_fonts = renku_kit::user_home_dir("/boot/home")
+            .join("config/non-packaged/data/fonts");
         for dir in [
-            "/boot/system/data/fonts/ttfonts",
-            "/boot/home/config/non-packaged/data/fonts",
-            "/usr/share/fonts/truetype/noto",
-            "/usr/share/fonts/truetype/dejavu",
+            PathBuf::from("/boot/system/data/fonts/ttfonts"),
+            user_fonts,
+            PathBuf::from("/usr/share/fonts/truetype/noto"),
+            PathBuf::from("/usr/share/fonts/truetype/dejavu"),
         ] {
-            if Path::new(dir).is_dir() {
-                db.load_fonts_dir(dir);
+            if dir.is_dir() {
+                db.load_fonts_dir(&dir);
             }
         }
         Arc::new(db)
@@ -53,18 +56,52 @@ fn premul_rgba_to_straight_bgra(src: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Bounded gzip decompression for `.svgz` payloads: stops strictly at
+/// `MAX_SVG_FILE_BYTES + 1` so crafted gzip bombs cannot cause OOM.
+fn decompress_svg_if_gzipped(data: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
+    if data.len() >= 2 && data[0] == 0x1f && data[1] == 0x8b {
+        let mut out = Vec::new();
+        GzDecoder::new(data)
+            .take(MAX_SVG_FILE_BYTES + 1)
+            .read_to_end(&mut out)
+            .ok()?;
+        if out.is_empty() || (out.len() as u64) > MAX_SVG_FILE_BYTES {
+            return None;
+        }
+        Some(std::borrow::Cow::Owned(out))
+    } else {
+        Some(std::borrow::Cow::Borrowed(data))
+    }
+}
+
 /// Rasterizes raw SVG or gzip-compressed SVGZ bytes into straight BGRA8.
+/// Disables external/filesystem `<image href="...">` resolution and bounds
+/// both `data:` URIs and `.svgz` gunzip expansion.
 pub fn render_svg_bytes(data: &[u8], max_dim: u32) -> Option<(DecodedImage, (u32, u32))> {
     if data.is_empty() || data.len() as u64 > MAX_SVG_FILE_BYTES || max_dim == 0 {
         return None;
     }
+    let xml_bytes = decompress_svg_if_gzipped(data)?;
+    let xml_str = std::str::from_utf8(&xml_bytes).ok()?;
     let clamped_max = max_dim.clamp(64, MAX_SVG_RENDER_DIM);
     catch_unwind(AssertUnwindSafe(|| {
+        let default_data = ImageHrefResolver::default_data_resolver();
         let opts = Options {
             fontdb: shared_svg_fontdb(),
+            resources_dir: None,
+            image_href_resolver: ImageHrefResolver {
+                resolve_data: Box::new(move |mime, raw, opts| {
+                    if raw.len() > MAX_SVG_DATA_URI_BYTES {
+                        return None;
+                    }
+                    default_data(mime, raw, opts)
+                }),
+                // Never read arbitrary local files, FIFOs, or `/dev/zero` via SVG hrefs.
+                resolve_string: Box::new(|_, _| None),
+            },
             ..Default::default()
         };
-        let tree = Tree::from_data(data, &opts).ok()?;
+        let tree = Tree::from_str(xml_str, &opts).ok()?;
         let sz = tree.size();
         let orig_w = sz.width();
         let orig_h = sz.height();
@@ -103,15 +140,7 @@ pub fn render_svg_file(
     if size_bytes == 0 || size_bytes > MAX_SVG_FILE_BYTES {
         return None;
     }
-    let mut file = File::open(path).ok()?;
-    let mut buf = Vec::with_capacity(size_bytes as usize);
-    file.by_ref()
-        .take(MAX_SVG_FILE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() as u64 > MAX_SVG_FILE_BYTES {
-        return None;
-    }
+    let buf = read_regular_file_bounded(path, MAX_SVG_FILE_BYTES)?;
     render_svg_bytes(&buf, max_dim)
 }
 
@@ -137,5 +166,53 @@ mod tests {
         assert!(img.bgra[mid] > 200 && img.bgra[mid + 2] < 50 && img.bgra[mid + 3] == 255);
 
         assert!(render_svg_bytes(b"not an svg <broken", 400).is_none());
+    }
+
+    #[test]
+    fn blocks_svg_local_file_href_and_bounds_svgz_decompression_bombs() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+
+        // 1. Local file <image href="..."> must NEVER be read from disk (CRIT-01).
+        let dir = std::env::temp_dir().join(format!("renku_ql_svg_sec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret_png = dir.join("secret.png");
+        let red_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255]));
+        red_img.save(&secret_png).unwrap();
+
+        let lfi_svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">
+                <rect x="0" y="0" width="64" height="64" fill="#00ff00"/>
+                <image href="{}" x="0" y="0" width="64" height="64"/>
+            </svg>"##,
+            secret_png.display()
+        );
+        let (img, _) = render_svg_bytes(lfi_svg.as_bytes(), 64).expect("svg renders backdrop");
+        // Center pixel must stay pure green (#00ff00 -> BGRA [0, 255, 0, 255]), NOT red from secret.png!
+        let mid = (32 * 64 + 32) * 4;
+        assert!(img.bgra[mid + 1] > 200 && img.bgra[mid + 2] < 20);
+
+        // 2. Valid small .svgz renders cleanly.
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#102030"/></svg>"##,
+        )
+        .unwrap();
+        let valid_svgz = gz.finish().unwrap();
+        assert!(render_svg_bytes(&valid_svgz, 64).is_some());
+
+        // 3. Oversized .svgz bomb (> MAX_SVG_FILE_BYTES uncompressed) is rejected cleanly.
+        let mut bomb_gz = GzEncoder::new(Vec::new(), Compression::best());
+        let chunk = vec![b' '; 64 * 1024];
+        for _ in 0..((MAX_SVG_FILE_BYTES / (64 * 1024)) + 2) {
+            bomb_gz.write_all(&chunk).unwrap();
+        }
+        let bomb_svgz = bomb_gz.finish().unwrap();
+        assert!((bomb_svgz.len() as u64) < MAX_SVG_FILE_BYTES);
+        assert!(render_svg_bytes(&bomb_svgz, 64).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
