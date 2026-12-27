@@ -191,7 +191,7 @@ impl LoadingState {
 /// BGRA `RenderImage` conversion, and Media Kit session open) on the caller thread
 /// (background worker in interactive mode, or main thread in headless verification).
 fn execute_preview_load(
-    engine: &QuickLookEngine,
+    engine: &mut QuickLookEngine,
     req: PreviewLoadRequest,
     cancel: &AtomicBool,
 ) -> PreviewLoadPayload {
@@ -342,10 +342,32 @@ fn execute_preview_load(
     }
 }
 
+enum PreviewRunner {
+    Sync(Box<QuickLookEngine>),
+    Async(AsyncLoader<PreviewLoadRequest, PreviewLoadPayload>),
+}
+
+impl PreviewRunner {
+    fn is_async(&self) -> bool {
+        matches!(self, Self::Async(_))
+    }
+
+    fn active_generation(&self) -> u64 {
+        match self {
+            Self::Async(loader) => loader.active_generation(),
+            Self::Sync(_) => 0,
+        }
+    }
+
+    fn cancel_current(&mut self) {
+        if let Self::Async(loader) = self {
+            loader.cancel_current();
+        }
+    }
+}
+
 pub struct QuickLookView {
-    engine: Arc<QuickLookEngine>,
-    loader: AsyncLoader<PreviewLoadRequest, PreviewLoadPayload>,
-    async_loading: bool,
+    runner: PreviewRunner,
     loading: Option<LoadingState>,
     catalog: Catalog,
     theme: HaikuTheme,
@@ -365,7 +387,7 @@ pub struct QuickLookView {
     scrollbar: ScrollBarState,
     last_track_travel: f32,
     focus_handle: FocusHandle,
-    ipc_stop: Arc<AtomicBool>,
+    _ipc_task: Option<gpui::Task<()>>,
     ipc: TrackerIpcGuard,
     echo_filter: TrackerSelectionEchoFilter,
     applied_title: String,
@@ -414,48 +436,52 @@ impl QuickLookView {
         .detach();
 
         let siblings = SiblingList::from_path(&initial_path);
-        let engine = Arc::new(QuickLookEngine::default_renku());
-        let worker_engine = Arc::clone(&engine);
-        let (loader, load_rx) =
-            AsyncLoader::new(move |req: PreviewLoadRequest, cancel: &AtomicBool| {
-                execute_preview_load(&worker_engine, req, cancel)
-            });
+        let mut engine = QuickLookEngine::default_renku();
+        let runner = if auto_play_media {
+            let (loader, load_rx) =
+                AsyncLoader::new(move |req: PreviewLoadRequest, cancel: &AtomicBool| {
+                    execute_preview_load(&mut engine, req, cancel)
+                });
 
-        // Receive completed background decodes on the GPUI foreground task:
-        // - Idle prefetches populate `prefetch_cache` silently (0 UI redraws).
-        // - Foreground loads flip seamlessly into the viewport and trigger idle prefetch.
-        cx.spawn(async move |this, cx| {
-            while let Ok(output) = load_rx.recv().await {
-                let alive = this
-                    .update(cx, |view, cx| {
-                        if output.is_prefetch {
-                            view.store_prefetch_payload(output.payload);
-                        } else if view.loader.active_generation() == output.generation {
-                            view.apply_load_payload(output.payload);
-                            view.schedule_idle_prefetch();
-                            cx.notify();
-                        }
-                    })
-                    .is_ok();
-                if !alive {
-                    break;
+            // Receive completed background decodes on the GPUI foreground task:
+            // - Idle prefetches populate `prefetch_cache` silently (0 UI redraws).
+            // - Foreground loads flip seamlessly into the viewport and trigger idle prefetch.
+            cx.spawn(async move |this, cx| {
+                while let Ok(output) = load_rx.recv().await {
+                    let alive = this
+                        .update(cx, |view, cx| {
+                            if output.is_prefetch {
+                                view.store_prefetch_payload(output.payload);
+                            } else if view.runner.active_generation() == output.generation {
+                                view.apply_load_payload(output.payload);
+                                view.schedule_idle_prefetch();
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
                 }
-            }
-        })
-        .detach();
+            })
+            .detach();
+            PreviewRunner::Async(loader)
+        } else {
+            PreviewRunner::Sync(Box::new(engine))
+        };
 
-        let ipc_stop = Arc::new(AtomicBool::new(false));
         let ipc = TrackerIpcGuard::install();
 
         // Event-driven Tracker IPC wakeup thread (0% CPU when idle; wakes GPUI
         // immediately whenever Tracker sends 'qltg', 'qlup', or B_REFS_RECEIVED).
-        if cfg!(target_os = "haiku") && auto_play_media {
+        // Dropping `_ipc_task` when `QuickLookView` drops closes `rx`, causing
+        // `tx.is_closed()` to immediately exit the wakeup thread (no `Arc<AtomicBool>`).
+        let _ipc_task = if cfg!(target_os = "haiku") && auto_play_media {
             let (tx, rx) = async_channel::bounded::<()>(1);
-            let stop = Arc::clone(&ipc_stop);
             let _ = std::thread::Builder::new()
                 .name("ql-ipc-wait".into())
                 .spawn(move || {
-                    while !stop.load(Ordering::Acquire) {
+                    while !tx.is_closed() {
                         let woke = wait_for_tracker_ipc(250);
                         if woke < 0 {
                             break;
@@ -465,7 +491,7 @@ impl QuickLookView {
                         }
                     }
                 });
-            cx.spawn(async move |this, cx| {
+            Some(cx.spawn(async move |this, cx| {
                 while rx.recv().await.is_ok() {
                     let alive = this
                         .update(cx, |view, cx| {
@@ -476,14 +502,13 @@ impl QuickLookView {
                         break;
                     }
                 }
-            })
-            .detach();
-        }
+            }))
+        } else {
+            None
+        };
 
         let mut view = Self {
-            engine,
-            loader,
-            async_loading: auto_play_media,
+            runner,
             loading: None,
             catalog,
             theme,
@@ -503,7 +528,7 @@ impl QuickLookView {
             scrollbar: ScrollBarState::new(),
             last_track_travel: 240.0,
             focus_handle: cx.focus_handle(),
-            ipc_stop,
+            _ipc_task,
             ipc,
             echo_filter: TrackerSelectionEchoFilter::default(),
             applied_title: String::new(),
@@ -540,7 +565,7 @@ impl QuickLookView {
         if let Some(key) = PrefetchKey::from_path(path, page, dark_mode, target_dim)
             && let Some(cached) = self.prefetch_cache.get(&key)
         {
-            self.loader.cancel_current();
+            self.runner.cancel_current();
             self.apply_cached_preview(cached);
             self.schedule_idle_prefetch();
             return;
@@ -558,14 +583,15 @@ impl QuickLookView {
             is_prefetch: false,
         };
 
-        if !self.async_loading {
-            let cancel = AtomicBool::new(false);
-            let payload = execute_preview_load(&self.engine, req, &cancel);
-            self.apply_load_payload(payload);
-            return;
-        }
-
-        let req_gen = self.loader.submit(req);
+        let req_gen = match &mut self.runner {
+            PreviewRunner::Sync(engine) => {
+                let cancel = AtomicBool::new(false);
+                let payload = execute_preview_load(engine, req, &cancel);
+                self.apply_load_payload(payload);
+                return;
+            }
+            PreviewRunner::Async(loader) => loader.submit(req),
+        };
         let size_label = std::fs::metadata(path)
             .ok()
             .filter(|m| !m.is_dir())
@@ -709,7 +735,7 @@ impl QuickLookView {
     }
 
     fn enqueue_prefetch(&mut self, path: &Path, page: usize, render_dim: u32) {
-        if !self.async_loading || !is_prefetch_eligible_path(path) {
+        if !self.runner.is_async() || !is_prefetch_eligible_path(path) {
             return;
         }
         let dark_mode = self.theme.is_dark();
@@ -719,23 +745,25 @@ impl QuickLookView {
         if self.prefetch_cache.contains(&key) {
             return;
         }
-        self.loader.submit_prefetch(PreviewLoadRequest {
-            path: path.to_path_buf(),
-            opts: PreviewOptions {
-                page,
-                dark_mode,
-                render_max_dim: Some(render_dim),
-            },
-            prev_volume: self.media_controls.volume,
-            prev_muted: self.media_controls.muted,
-            is_prefetch: true,
-        });
+        if let PreviewRunner::Async(loader) = &mut self.runner {
+            loader.submit_prefetch(PreviewLoadRequest {
+                path: path.to_path_buf(),
+                opts: PreviewOptions {
+                    page,
+                    dark_mode,
+                    render_max_dim: Some(render_dim),
+                },
+                prev_volume: self.media_controls.volume,
+                prev_muted: self.media_controls.muted,
+                is_prefetch: true,
+            });
+        }
     }
 
     /// Silently queues idle prefetching for the next/previous PDF pages and
     /// adjacent static sibling files (never touching live audio/video sessions).
     fn schedule_idle_prefetch(&mut self) {
-        if !self.async_loading {
+        if !self.runner.is_async() {
             return;
         }
         // 1. Multi-page PDF: prioritize page + 1, then page - 1 at current zoom tier.
@@ -789,13 +817,16 @@ impl QuickLookView {
             prev_muted: self.media_controls.muted,
             is_prefetch: false,
         };
-        if !self.async_loading {
-            let cancel = AtomicBool::new(false);
-            let payload = execute_preview_load(&self.engine, req, &cancel);
-            self.apply_load_payload(payload);
-            return;
+        match &mut self.runner {
+            PreviewRunner::Sync(engine) => {
+                let cancel = AtomicBool::new(false);
+                let payload = execute_preview_load(engine, req, &cancel);
+                self.apply_load_payload(payload);
+            }
+            PreviewRunner::Async(loader) => {
+                let _ = loader.submit(req);
+            }
         }
-        let _ = self.loader.submit(req);
     }
 
     fn apply_zoom_step(&mut self, delta_steps: i32) {
@@ -876,7 +907,7 @@ impl QuickLookView {
 
     fn open_with_selected(&mut self, app_sig: &str, cx: &mut Context<Self>) {
         self.open_with_open = false;
-        self.loader.cancel_current();
+        self.runner.cancel_current();
         self.loading = None;
         self.media_session = None;
         renku_quicklook::media::shutdown_all_media();
@@ -1149,7 +1180,7 @@ impl QuickLookView {
     }
 
     fn quit_cleanly(&mut self, cx: &mut Context<Self>) {
-        self.loader.cancel_current();
+        self.runner.cancel_current();
         self.loading = None;
         self.media_session = None;
         renku_quicklook::media::shutdown_all_media();
@@ -1158,7 +1189,7 @@ impl QuickLookView {
 
     fn open_current(&mut self, cx: &mut Context<Self>) {
         // Cancel pending decode and stop inline media playback before handing off.
-        self.loader.cancel_current();
+        self.runner.cancel_current();
         self.loading = None;
         self.media_session = None;
         renku_quicklook::media::shutdown_all_media();
@@ -2031,12 +2062,6 @@ impl QuickLookView {
             .py(px(6.0))
             .bg(rgb(self.theme.panel_bg))
             .child(recessed_outer_frame(&self.theme, true, scroll_inner))
-    }
-}
-
-impl Drop for QuickLookView {
-    fn drop(&mut self) {
-        self.ipc_stop.store(true, Ordering::Release);
     }
 }
 

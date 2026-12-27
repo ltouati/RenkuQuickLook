@@ -305,9 +305,9 @@ pub struct PreviewOptions {
     pub render_max_dim: Option<u32>,
 }
 
-pub trait QuickLookProvider: Send + Sync {
+pub trait QuickLookProvider: Send {
     fn load(
-        &self,
+        &mut self,
         path: &Path,
         meta: &FileSummary,
         opts: PreviewOptions,
@@ -417,7 +417,7 @@ impl SvgProvider {
 
 impl QuickLookProvider for SvgProvider {
     fn load(
-        &self,
+        &mut self,
         path: &Path,
         meta: &FileSummary,
         opts: PreviewOptions,
@@ -566,7 +566,7 @@ impl ImageProvider {
 
 impl QuickLookProvider for ImageProvider {
     fn load(
-        &self,
+        &mut self,
         path: &Path,
         meta: &FileSummary,
         _opts: PreviewOptions,
@@ -762,7 +762,7 @@ impl PdfProvider {
 
 impl QuickLookProvider for PdfProvider {
     fn load(
-        &self,
+        &mut self,
         path: &Path,
         meta: &FileSummary,
         opts: PreviewOptions,
@@ -871,7 +871,7 @@ impl FontProvider {
 
 impl QuickLookProvider for FontProvider {
     fn load(
-        &self,
+        &mut self,
         path: &Path,
         meta: &FileSummary,
         opts: PreviewOptions,
@@ -924,7 +924,7 @@ impl TableProvider {
 
 impl QuickLookProvider for TableProvider {
     fn load(
-        &self,
+        &mut self,
         path: &Path,
         meta: &FileSummary,
         opts: PreviewOptions,
@@ -1043,7 +1043,7 @@ impl MediaProvider {
 
 impl QuickLookProvider for MediaProvider {
     fn load(
-        &self,
+        &mut self,
         path: &Path,
         meta: &FileSummary,
         _opts: PreviewOptions,
@@ -1103,7 +1103,7 @@ pub struct TextMarkdownProvider;
 
 impl QuickLookProvider for TextMarkdownProvider {
     fn load(
-        &self,
+        &mut self,
         path: &Path,
         meta: &FileSummary,
         opts: PreviewOptions,
@@ -1205,7 +1205,7 @@ pub struct FolderAndMetadataProvider;
 
 impl QuickLookProvider for FolderAndMetadataProvider {
     fn load(
-        &self,
+        &mut self,
         path: &Path,
         meta: &FileSummary,
         _opts: PreviewOptions,
@@ -1316,7 +1316,7 @@ impl QuickLookEngine {
     }
 
     pub fn load_preview(
-        &self,
+        &mut self,
         path: &Path,
         page: usize,
         cancel: &AtomicBool,
@@ -1333,7 +1333,7 @@ impl QuickLookEngine {
     }
 
     pub fn load_preview_with_options(
-        &self,
+        &mut self,
         path: &Path,
         opts: PreviewOptions,
         cancel: &AtomicBool,
@@ -1342,7 +1342,7 @@ impl QuickLookEngine {
             return None;
         }
         let meta = FileSummary::collect(path)?;
-        for provider in &self.providers {
+        for provider in &mut self.providers {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
@@ -1369,7 +1369,7 @@ mod tests {
         let big_content = chunk.repeat(4000); // > 150 KiB (> 64 KiB cap)
         std::fs::write(&big_rs, &big_content).unwrap();
 
-        let engine = QuickLookEngine::default_renku();
+        let mut engine = QuickLookEngine::default_renku();
         let cancel = AtomicBool::new(false);
         let doc = engine.load_preview(&big_rs, 0, &cancel).expect("text preview");
         match doc.body {
@@ -1399,7 +1399,7 @@ mod tests {
         let md_path = dir.join("guide.md");
         std::fs::write(&md_path, "# Hello\n\n```rust\nlet x = 1;\n```\n").unwrap();
 
-        let engine = QuickLookEngine::default_renku();
+        let mut engine = QuickLookEngine::default_renku();
         let cancel = AtomicBool::new(false);
         let doc = engine.load_preview(&md_path, 0, &cancel).expect("md preview");
         match doc.body {
@@ -1428,7 +1428,7 @@ mod tests {
         let corrupt_png = dir.join("broken.png");
         std::fs::write(&corrupt_png, [0x89, 0x50, 0x4e, 0x47, 0x00, 0x00, 0xff, 0xfe]).unwrap();
 
-        let engine = QuickLookEngine::default_renku();
+        let mut engine = QuickLookEngine::default_renku();
         let cancel = AtomicBool::new(false);
         let doc = engine
             .load_preview(&corrupt_png, 0, &cancel)
@@ -1448,7 +1448,7 @@ mod tests {
         let img = image::RgbaImage::from_pixel(16, 8, image::Rgba([0x33, 0x66, 0x98, 0xff]));
         img.save(&png_path).unwrap();
 
-        let engine = QuickLookEngine::default_renku();
+        let mut engine = QuickLookEngine::default_renku();
         let cancel = AtomicBool::new(false);
         let doc = engine.load_preview(&png_path, 0, &cancel).expect("png preview");
         match doc.body {
@@ -1476,7 +1476,7 @@ mod tests {
         let mp4 = dir.join("clip.mp4");
         std::fs::write(&mp4, b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41").unwrap();
 
-        let engine = QuickLookEngine::default_renku();
+        let mut engine = QuickLookEngine::default_renku();
         let cancel = AtomicBool::new(false);
 
         let pdf_doc = engine.load_preview(&pdf, 0, &cancel).expect("pdf");
@@ -1525,7 +1525,7 @@ mod tests {
         );
         std::fs::write(&pdf_path, &bytes).unwrap();
 
-        let engine = QuickLookEngine::default_renku();
+        let mut engine = QuickLookEngine::default_renku();
         let cancel = AtomicBool::new(false);
         let doc = engine.load_preview(&pdf_path, 0, &cancel).expect("pdf preview");
         match doc.body {
@@ -1544,7 +1544,7 @@ mod tests {
             .join("tests/fixtures/flat_red_64.heic");
         assert!(fixture.exists(), "HEIC fixture missing");
 
-        let engine = QuickLookEngine::default_renku();
+        let mut engine = QuickLookEngine::default_renku();
         let cancel = AtomicBool::new(false);
         let doc = engine.load_preview(&fixture, 0, &cancel).expect("heic preview");
         match doc.body {
@@ -1637,7 +1637,7 @@ mod tests {
         let pdf_path = dir.join("two_pages.pdf");
         std::fs::write(&pdf_path, build_two_page_test_pdf()).unwrap();
 
-        let engine = QuickLookEngine::default_renku();
+        let mut engine = QuickLookEngine::default_renku();
         let cancel = AtomicBool::new(false);
 
         // Page 0: red 2:1 landscape page
@@ -1704,7 +1704,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
-        let engine = QuickLookEngine::default_renku();
+        let mut engine = QuickLookEngine::default_renku();
         let cancel = AtomicBool::new(false);
 
         let svg_path = dir.join("badge.svg");

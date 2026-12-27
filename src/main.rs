@@ -32,7 +32,7 @@ fn print_help() {
 
 fn run_inspect(paths: &[PathBuf]) {
     let _app = renku_window::App::init("application/x-vnd.RenkuOS-QuickLookInspect").ok();
-    let engine = QuickLookEngine::default_renku();
+    let mut engine = QuickLookEngine::default_renku();
     let cancel = AtomicBool::new(false);
     for path in paths {
         let name = path

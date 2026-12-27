@@ -7,7 +7,8 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 /// Grace delay before displaying the loading animation so fast (< 60 ms)
@@ -35,11 +36,10 @@ struct PendingJob<Req> {
     cancel: Arc<AtomicBool>,
 }
 
-struct WorkerSlot<Req> {
-    pending: Option<PendingJob<Req>>,
-    prefetch_queue: VecDeque<PendingJob<Req>>,
-    active_cancel: Option<Arc<AtomicBool>>,
-    stop: bool,
+enum WorkerCmd<Req> {
+    Submit(PendingJob<Req>),
+    Prefetch(PendingJob<Req>),
+    Cancel,
 }
 
 /// Returns whether `path` is a safe static file eligible for idle background
@@ -200,55 +200,89 @@ impl<V: Clone> PrefetchCache<V> {
     }
 }
 
-/// Runs preview decoding on a dedicated background worker thread so the GPUI
-/// UI thread never blocks during slow image, PDF, RAW, HEIC, or media decodes.
+/// Runs preview decoding on a dedicated background worker thread owned via an
+/// `mpsc` command channel so the GPUI UI thread never blocks during slow image,
+/// PDF, RAW, HEIC, or media decodes and the worker can exclusively own `&mut`
+/// decoder state (zero `Mutex`/`Condvar`).
 ///
 /// Burst submissions (e.g. holding `Down` through a folder) coalesce cleanly:
-/// any active decode is signalled via its `AtomicBool` cancel flag, and any
-/// queued-but-unstarted request is replaced with the newest submission.
+/// any active decode is signalled via its `AtomicBool` cancel flag, and the
+/// worker drains queued commands to execute only the latest submission.
 pub struct AsyncLoader<Req, Res> {
-    state: Arc<(Mutex<WorkerSlot<Req>>, Condvar)>,
+    cmd_tx: Option<mpsc::Sender<WorkerCmd<Req>>>,
+    active_cancel: Option<Arc<AtomicBool>>,
+    prefetch_cancels: Vec<Arc<AtomicBool>>,
     generation: u64,
+    worker: Option<JoinHandle<()>>,
     _marker: std::marker::PhantomData<Res>,
 }
 
 impl<Req: Send + 'static, Res: Send + 'static> AsyncLoader<Req, Res> {
-    pub fn new<F>(worker_fn: F) -> (Self, async_channel::Receiver<LoadOutput<Res>>)
+    pub fn new<F>(mut worker_fn: F) -> (Self, async_channel::Receiver<LoadOutput<Res>>)
     where
-        F: Fn(Req, &AtomicBool) -> Res + Send + 'static,
+        F: FnMut(Req, &AtomicBool) -> Res + Send + 'static,
     {
-        let (tx, rx) = async_channel::unbounded();
-        let state = Arc::new((
-            Mutex::new(WorkerSlot {
-                pending: None,
-                prefetch_queue: VecDeque::with_capacity(MAX_PREFETCH_QUEUE),
-                active_cancel: None,
-                stop: false,
-            }),
-            Condvar::new(),
-        ));
-        let worker_state = Arc::clone(&state);
+        let (out_tx, out_rx) = async_channel::unbounded();
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd<Req>>();
 
-        let _ = std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("ql-decode-worker".into())
             .spawn(move || {
-                loop {
-                    let job = {
-                        let mut slot = worker_state.0.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            if slot.stop {
-                                return;
+                let mut pending_fg: Option<PendingJob<Req>> = None;
+                let mut prefetch_queue: VecDeque<PendingJob<Req>> =
+                    VecDeque::with_capacity(MAX_PREFETCH_QUEUE);
+
+                let apply_cmd = |cmd: WorkerCmd<Req>,
+                                 pending_fg: &mut Option<PendingJob<Req>>,
+                                 prefetch_queue: &mut VecDeque<PendingJob<Req>>| {
+                    match cmd {
+                        WorkerCmd::Submit(job) => {
+                            if let Some(old) = pending_fg.replace(job) {
+                                old.cancel.store(true, Ordering::Release);
                             }
-                            if let Some(job) = slot.pending.take() {
-                                slot.active_cancel = Some(Arc::clone(&job.cancel));
-                                break job;
+                            for queued in prefetch_queue.drain(..) {
+                                queued.cancel.store(true, Ordering::Release);
                             }
-                            if let Some(job) = slot.prefetch_queue.pop_front() {
-                                slot.active_cancel = Some(Arc::clone(&job.cancel));
-                                break job;
-                            }
-                            slot = worker_state.1.wait(slot).unwrap_or_else(|e| e.into_inner());
                         }
+                        WorkerCmd::Prefetch(job) => {
+                            if pending_fg.is_none() && prefetch_queue.len() < MAX_PREFETCH_QUEUE {
+                                prefetch_queue.push_back(job);
+                            } else {
+                                job.cancel.store(true, Ordering::Release);
+                            }
+                        }
+                        WorkerCmd::Cancel => {
+                            if let Some(old) = pending_fg.take() {
+                                old.cancel.store(true, Ordering::Release);
+                            }
+                            for queued in prefetch_queue.drain(..) {
+                                queued.cancel.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                };
+
+                loop {
+                    if pending_fg.is_none() && prefetch_queue.is_empty() {
+                        match cmd_rx.recv() {
+                            Ok(cmd) => apply_cmd(cmd, &mut pending_fg, &mut prefetch_queue),
+                            Err(_) => return,
+                        }
+                    }
+
+                    loop {
+                        match cmd_rx.try_recv() {
+                            Ok(cmd) => apply_cmd(cmd, &mut pending_fg, &mut prefetch_queue),
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => return,
+                        }
+                    }
+
+                    let Some(job) = pending_fg
+                        .take()
+                        .or_else(|| prefetch_queue.pop_front())
+                    else {
+                        continue;
                     };
 
                     if job.cancel.load(Ordering::Acquire) {
@@ -256,76 +290,65 @@ impl<Req: Send + 'static, Res: Send + 'static> AsyncLoader<Req, Res> {
                     }
 
                     let payload = worker_fn(job.request, &job.cancel);
-                    let cancelled = job.cancel.load(Ordering::Acquire);
-                    {
-                        let mut slot = worker_state.0.lock().unwrap_or_else(|e| e.into_inner());
-                        if slot
-                            .active_cancel
-                            .as_ref()
-                            .is_some_and(|c| Arc::ptr_eq(c, &job.cancel))
-                        {
-                            slot.active_cancel = None;
-                        }
-                    }
-
-                    if !cancelled {
-                        let _ = tx.send_blocking(LoadOutput {
+                    if !job.cancel.load(Ordering::Acquire) {
+                        let _ = out_tx.send_blocking(LoadOutput {
                             generation: job.generation,
                             is_prefetch: job.is_prefetch,
                             payload,
                         });
                     }
                 }
-            });
+            })
+            .ok();
 
         (
             Self {
-                state,
+                cmd_tx: Some(cmd_tx),
+                active_cancel: None,
+                prefetch_cancels: Vec::with_capacity(MAX_PREFETCH_QUEUE),
                 generation: 0,
+                worker,
                 _marker: std::marker::PhantomData,
             },
-            rx,
+            out_rx,
         )
     }
 
     pub fn submit(&mut self, request: Req) -> u64 {
         self.generation = self.generation.wrapping_add(1).max(1);
         let req_gen = self.generation;
+        self.cancel_inflight_handles();
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut slot = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = slot.active_cancel.as_ref() {
-            active.store(true, Ordering::Release);
+        self.active_cancel = Some(Arc::clone(&cancel));
+        if let Some(tx) = self.cmd_tx.as_ref() {
+            let _ = tx.send(WorkerCmd::Submit(PendingJob {
+                generation: req_gen,
+                is_prefetch: false,
+                request,
+                cancel,
+            }));
         }
-        if let Some(old_pending) = slot.pending.take() {
-            old_pending.cancel.store(true, Ordering::Release);
-        }
-        for queued in slot.prefetch_queue.drain(..) {
-            queued.cancel.store(true, Ordering::Release);
-        }
-        slot.pending = Some(PendingJob {
-            generation: req_gen,
-            is_prefetch: false,
-            request,
-            cancel,
-        });
-        self.state.1.notify_one();
         req_gen
     }
 
     /// Enqueues a low-priority idle prefetch job that only runs when no
     /// foreground request is pending and is immediately preempted by `submit()`.
     pub fn submit_prefetch(&mut self, request: Req) {
-        let mut slot = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.stop || slot.pending.is_some() || slot.prefetch_queue.len() >= MAX_PREFETCH_QUEUE {
+        self.prefetch_cancels
+            .retain(|c| !c.load(Ordering::Acquire) && Arc::strong_count(c) > 1);
+        if self.prefetch_cancels.len() >= MAX_PREFETCH_QUEUE {
             return;
         }
-        slot.prefetch_queue.push_back(PendingJob {
-            generation: 0,
-            is_prefetch: true,
-            request,
-            cancel: Arc::new(AtomicBool::new(false)),
-        });
-        self.state.1.notify_one();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.prefetch_cancels.push(Arc::clone(&cancel));
+        if let Some(tx) = self.cmd_tx.as_ref() {
+            let _ = tx.send(WorkerCmd::Prefetch(PendingJob {
+                generation: 0,
+                is_prefetch: true,
+                request,
+                cancel,
+            }));
+        }
     }
 
     pub fn active_generation(&self) -> u64 {
@@ -334,33 +357,31 @@ impl<Req: Send + 'static, Res: Send + 'static> AsyncLoader<Req, Res> {
 
     pub fn cancel_current(&mut self) {
         self.generation = self.generation.wrapping_add(1).max(1);
-        let mut slot = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = slot.active_cancel.as_ref() {
+        self.cancel_inflight_handles();
+        if let Some(tx) = self.cmd_tx.as_ref() {
+            let _ = tx.send(WorkerCmd::Cancel);
+        }
+    }
+}
+
+impl<Req, Res> AsyncLoader<Req, Res> {
+    fn cancel_inflight_handles(&mut self) {
+        if let Some(active) = self.active_cancel.take() {
             active.store(true, Ordering::Release);
         }
-        if let Some(old_pending) = slot.pending.take() {
-            old_pending.cancel.store(true, Ordering::Release);
-        }
-        for queued in slot.prefetch_queue.drain(..) {
-            queued.cancel.store(true, Ordering::Release);
+        for flag in self.prefetch_cancels.drain(..) {
+            flag.store(true, Ordering::Release);
         }
     }
 }
 
 impl<Req, Res> Drop for AsyncLoader<Req, Res> {
     fn drop(&mut self) {
-        let mut slot = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
-        slot.stop = true;
-        if let Some(active) = slot.active_cancel.as_ref() {
-            active.store(true, Ordering::Release);
+        self.cancel_inflight_handles();
+        drop(self.cmd_tx.take());
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
         }
-        if let Some(old_pending) = slot.pending.take() {
-            old_pending.cancel.store(true, Ordering::Release);
-        }
-        for queued in slot.prefetch_queue.drain(..) {
-            queued.cancel.store(true, Ordering::Release);
-        }
-        self.state.1.notify_all();
     }
 }
 
@@ -641,5 +662,21 @@ mod tests {
         let o2 = rx.recv_blocking().expect("second prefetch");
         assert!(o1.is_prefetch && o1.generation == 0 && o1.payload == 6);
         assert!(o2.is_prefetch && o2.generation == 0 && o2.payload == 12);
+    }
+
+    #[test]
+    fn worker_exclusively_owns_mutable_state_without_mutex() {
+        let mut owned_sum = 0u32;
+        let (mut loader, rx) = AsyncLoader::new(move |delta: u32, _cancel| {
+            owned_sum += delta;
+            owned_sum
+        });
+        let g1 = loader.submit(10);
+        assert_eq!(rx.recv_blocking().unwrap().payload, 10);
+        let g2 = loader.submit(5);
+        let out2 = rx.recv_blocking().unwrap();
+        assert!(g2 > g1);
+        assert_eq!(out2.generation, g2);
+        assert_eq!(out2.payload, 15);
     }
 }

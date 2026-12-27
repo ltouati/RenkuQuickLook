@@ -22,7 +22,7 @@ use std::fs::File;
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// Hard cap on PDF file bytes loaded into memory (64 MiB).
@@ -201,9 +201,10 @@ pub enum PdfRenderOutcome {
     InvalidOrUnsupported,
 }
 
-/// Thread-safe, bounded PDF renderer with multi-document + multi-page LRU caching.
+/// Bounded PDF renderer with multi-document + multi-page LRU caching.
+/// Owned exclusively (`&mut self`) by the preview worker thread (no `Mutex`).
 pub struct PdfRenderer {
-    cache: Mutex<PdfCacheState>,
+    cache: PdfCacheState,
 }
 
 impl Default for PdfRenderer {
@@ -219,20 +220,17 @@ impl PdfRenderer {
 
     pub fn with_limits(max_docs: usize, max_pages: usize, max_bytes: usize) -> Self {
         Self {
-            cache: Mutex::new(PdfCacheState::new(max_docs, max_pages, max_bytes)),
+            cache: PdfCacheState::new(max_docs, max_pages, max_bytes),
         }
     }
 
     pub fn stats(&self) -> PdfCacheStats {
-        self.cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stats
+        self.cache.stats
     }
 
     /// Loads (or reuses cached) `path` and renders `requested_page` (0-indexed, clamped).
     pub fn render_page(
-        &self,
+        &mut self,
         path: &Path,
         size_bytes: u64,
         requested_page: usize,
@@ -248,9 +246,8 @@ impl PdfRenderer {
             modified,
         };
 
-        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let (total_pages, version_label, title, author) =
-            match guard.get_or_load_doc(path, size_bytes, &doc_key) {
+            match self.cache.get_or_load_doc(path, size_bytes, &doc_key) {
                 Ok(doc) => (
                     doc.total_pages,
                     doc.version_label.clone(),
@@ -271,7 +268,7 @@ impl PdfRenderer {
         };
 
         // Fast path: zero-copy Arc hit from multi-document page LRU cache.
-        if let Some(image) = guard.lookup_page(&page_key) {
+        if let Some(image) = self.cache.lookup_page(&page_key) {
             return PdfRenderOutcome::Rendered {
                 page: page_idx,
                 total_pages,
@@ -282,7 +279,7 @@ impl PdfRenderer {
             };
         }
 
-        let Some(doc) = guard.docs.front() else {
+        let Some(doc) = self.cache.docs.front() else {
             return PdfRenderOutcome::InvalidOrUnsupported;
         };
         let page = &doc.pdf.pages()[page_idx];
@@ -316,8 +313,8 @@ impl PdfRenderer {
             return PdfRenderOutcome::InvalidOrUnsupported;
         };
 
-        guard.stats.page_renders += 1;
-        guard.insert_page(page_key, Arc::clone(&image));
+        self.cache.stats.page_renders += 1;
+        self.cache.insert_page(page_key, Arc::clone(&image));
 
         PdfRenderOutcome::Rendered {
             page: page_idx,
@@ -496,7 +493,7 @@ mod tests {
         std::fs::write(&p1, &b1).unwrap();
         std::fs::write(&p2, &b2).unwrap();
 
-        let renderer = PdfRenderer::new();
+        let mut renderer = PdfRenderer::new();
         let first = renderer.render_page(&p1, b1.len() as u64, 0, 200);
         let second = renderer.render_page(&p1, b1.len() as u64, 0, 200);
         match (first, second) {
@@ -563,7 +560,7 @@ mod tests {
         std::fs::write(&p1, &b1).unwrap();
         std::fs::write(&p2, &b2).unwrap();
 
-        let renderer = PdfRenderer::new();
+        let mut renderer = PdfRenderer::new();
         let img1 = match renderer.render_page(&p1, b1.len() as u64, 0, 200) {
             PdfRenderOutcome::Rendered { image, .. } => image,
             other => panic!("expected rendered p1, got {other:?}"),
@@ -600,7 +597,7 @@ mod tests {
 
         // Bounded byte budget evicts oldest rasterized page cleanly
         let tiny_budget = 200 * 200 * 4 + 1024; // fits 1 page of 200x200 BGRA, not 2
-        let bounded = PdfRenderer::with_limits(2, 16, tiny_budget);
+        let mut bounded = PdfRenderer::with_limits(2, 16, tiny_budget);
         let _ = bounded.render_page(&p1, b1.len() as u64, 0, 200);
         let _ = bounded.render_page(&p2, b2.len() as u64, 0, 200);
         assert!(
