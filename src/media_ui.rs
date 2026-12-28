@@ -300,6 +300,7 @@ where
     let back_img = cached_skip_arrow_icon(false);
     let fwd_img = cached_skip_arrow_icon(true);
 
+    let font_scale = (renku_kit::HaikuTheme::from_system().plain_font_size / 12.0).max(1.0);
     let speed_el = if controls.is_default_speed() {
         div()
             .w(px(36.0))
@@ -311,8 +312,8 @@ where
             .child(img(cached_speed_gauge_icon()).w(px(21.0)).h(px(21.0)))
     } else {
         div()
-            .w(px(36.0))
-            .h(px(24.0))
+            .w(px((36.0 * font_scale).round()))
+            .h(px((24.0 * font_scale).round()))
             .rounded(px(12.0))
             .bg(rgb(0x4c515d))
             .border_1()
@@ -320,7 +321,7 @@ where
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(10.5))
+            .text_size(px((10.5 * font_scale).round()))
             .font_weight(gpui::FontWeight::BOLD)
             .text_color(rgb(TEXT_PRIMARY))
             .on_mouse_down(MouseButton::Left, on_cycle_speed)
@@ -408,11 +409,11 @@ where
         // Elapsed timestamp
         .child(
             div()
-                .w(px(46.0))
+                .w(px((46.0 * font_scale).round()))
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .text_right()
-                .text_size(px(12.5))
+                .text_size(px((12.5 * font_scale).round()))
                 .text_color(rgb(TEXT_MUTED))
                 .child(format_media_timestamp(controls.position_us)),
         )
@@ -457,11 +458,11 @@ where
         // Total duration timestamp
         .child(
             div()
-                .w(px(46.0))
+                .w(px((46.0 * font_scale).round()))
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .text_left()
-                .text_size(px(12.5))
+                .text_size(px((12.5 * font_scale).round()))
                 .text_color(rgb(TEXT_MUTED))
                 .child(format_media_timestamp(controls.duration_us)),
         )
@@ -484,6 +485,7 @@ pub fn render_audio_stage(
     volume_capsule: gpui::Div,
     transport_capsule: gpui::Div,
 ) -> gpui::Div {
+    let font_scale = (renku_kit::HaikuTheme::from_system().plain_font_size / 12.0).max(1.0);
     let art_img = artwork.unwrap_or_else(cached_music_note_artwork);
     let mut info_col = div()
         .flex()
@@ -491,12 +493,12 @@ pub fn render_audio_stage(
         .items_start()
         .justify_center()
         .gap(px(8.0))
-        .max_w(px(360.0));
+        .max_w(px((360.0 * font_scale).round()));
 
     if let Some(t) = title {
         info_col = info_col.child(
             div()
-                .text_size(px(17.0))
+                .text_size(px((17.0 * font_scale).round()))
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(rgb(TEXT_PRIMARY))
                 .child(t.to_string()),
@@ -505,7 +507,7 @@ pub fn render_audio_stage(
     if let Some(a) = artist {
         info_col = info_col.child(
             div()
-                .text_size(px(13.5))
+                .text_size(px((13.5 * font_scale).round()))
                 .text_color(rgb(TEXT_MUTED))
                 .child(a.to_string()),
         );
@@ -519,13 +521,13 @@ pub fn render_audio_stage(
             .gap(px(6.0))
             .child(
                 div()
-                    .text_size(px(17.0))
+                    .text_size(px((17.0 * font_scale).round()))
                     .text_color(rgb(TEXT_MUTED))
                     .child(format!("{duration_label}:")),
             )
             .child(
                 div()
-                    .text_size(px(17.0))
+                    .text_size(px((17.0 * font_scale).round()))
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(rgb(TEXT_PRIMARY))
                     .child(format_short_duration(duration_us)),
@@ -538,7 +540,7 @@ pub fn render_audio_stage(
         info_col = info_col.child(
             div()
                 .mt(px(2.0))
-                .text_size(px(12.0))
+                .text_size(px((12.0 * font_scale).round()))
                 .text_color(rgb(0x888d99))
                 .child(meta.to_string()),
         );
@@ -547,7 +549,7 @@ pub fn render_audio_stage(
         info_col = info_col.child(
             div()
                 .mt(px(4.0))
-                .text_size(px(12.0))
+                .text_size(px((12.0 * font_scale).round()))
                 .text_color(rgb(0xd4a46a))
                 .child(msg.to_string()),
         );
@@ -636,12 +638,13 @@ where
             .justify_center()
             .child(img(handle).w(px(draw_w)).h(px(draw_h)))
     } else {
+        let font_scale = (renku_kit::HaikuTheme::from_system().plain_font_size / 12.0).max(1.0);
         div()
             .size_full()
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(14.0))
+            .text_size(px((14.0 * font_scale).round()))
             .text_color(rgb(TEXT_MUTED))
             .child(fallback_msg.to_string())
     };
