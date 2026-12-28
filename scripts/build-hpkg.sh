@@ -56,8 +56,8 @@ mkdir -p "$STAGE_DIR/data/licenses"
 mkdir -p "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-QuickLook"
 mkdir -p "$OUT_DIR"
 
-cp "$BINARY" "$STAGE_DIR/apps/RenkuQuickLook"
-chmod 0755 "$STAGE_DIR/apps/RenkuQuickLook"
+cp "$BINARY" "$STAGE_DIR/apps/QuickLook"
+chmod 0755 "$STAGE_DIR/apps/QuickLook"
 
 if ! command -v python3 >/dev/null 2>&1; then
   echo "Error: python3 is required to embed/verify Haiku ELF resources." >&2
@@ -107,11 +107,11 @@ embed_rdef() {
   echo "[OK] Embedded & verified $(basename "$target_bin") resources via ${backend} (${expected_sig})"
 }
 
-embed_rdef "$STAGE_DIR/apps/RenkuQuickLook" \
+embed_rdef "$STAGE_DIR/apps/QuickLook" \
   "$ROOT_DIR/packaging/RenkuQuickLook.rdef" \
   "application/x-vnd.RenkuOS-QuickLook"
 
-ln -sf "../apps/RenkuQuickLook" "$STAGE_DIR/bin/renku-quicklook"
+ln -sf "../apps/QuickLook" "$STAGE_DIR/bin/renku-quicklook"
 cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/data/licenses/MIT"
 cp "$ROOT_DIR"/data/catalogs/*.catkeys \
   "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-QuickLook/"
@@ -129,7 +129,7 @@ for req_attr in "<BEOS:ICON" "<BEOS:APP_SIG" "<BEOS:TYPE"; do
 done
 PKG_PATHS="$("$PACKAGE_TOOL" list -p "$HPKG_PATH")"
 for required in \
-  "apps/RenkuQuickLook" \
+  "apps/QuickLook" \
   "bin/renku-quicklook" \
   "data/licenses/MIT" \
   "data/locale/catalogs/application/x-vnd.RenkuOS-QuickLook/en.catkeys"; do
