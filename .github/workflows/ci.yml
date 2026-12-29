@@ -50,7 +50,10 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run unit tests (providers, markdown, syntax, format, i18n, bridge)
-        run: cargo test --locked --target x86_64-unknown-linux-gnu
+        uses: ltouati/renku-gpui/.github/actions/rust-test-summary@main
+        with:
+          command: cargo test --locked --target x86_64-unknown-linux-gnu
+          title: Rust Tests (RenkuQuickLook)
 
       - name: Run C++ BBitmap color-space & media ring-buffer unit tests
         run: |
@@ -245,6 +248,8 @@ jobs:
   qemu-e2e:
     name: QEMU E2E (RenkuOS renku-reverse-venus)
     needs: package-renku-x86_64
+    permissions:
+      contents: write
     uses: ltouati/renku-gpui/.github/workflows/qemu-e2e.yml@main
     with:
       hpkg_artifact: renku-quicklook-x86_64-hpkg
