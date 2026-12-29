@@ -95,23 +95,35 @@ case_tracker_ipc_qlup_qltg_and_bcopy() {
   /boot/system/apps/QuickLook --locale fr "$FIX/readme.md" < /dev/null > /tmp/ql_ipc.log 2>&1 &
   QL_PID=$!
   e2e_wait_proc "apps/QuickLook" 15
-  sleep 2
+  for _ in $(seq 1 15); do
+    hey -o "$SIG" get Title of Window 0 2>/dev/null | grep -q "readme.md" && break
+    sleep 0.5
+  done
   hey -o "$SIG" get Title of Window 0 2>/dev/null | grep -q "readme.md"
   e2e_screenshot quicklook_md_fr
 
   clipboard -c >/dev/null 2>&1 || true
   hey "$SIG" let View 0 of Window 0 do COPY >/dev/null 2>&1 || true
-  sleep 0.5
+  for _ in $(seq 1 10); do
+    clipboard -p 2>/dev/null | grep -q "RenkuOS QuickLook E2E" && break
+    sleep 0.5
+  done
   clipboard -p 2>/dev/null | grep -q "RenkuOS QuickLook E2E"
 
   hey "$SIG" qlup with path="$FIX/data.csv" >/dev/null 2>&1
-  sleep 1.5
+  for _ in $(seq 1 15); do
+    hey -o "$SIG" get Title of Window 0 2>/dev/null | grep -q "data.csv" && break
+    sleep 0.5
+  done
   kill -0 "$QL_PID"
   hey -o "$SIG" get Title of Window 0 2>/dev/null | grep -q "data.csv"
   e2e_screenshot quicklook_csv
 
   hey "$SIG" qltg with path="$FIX/sample.svg" >/dev/null 2>&1
-  sleep 1.5
+  for _ in $(seq 1 15); do
+    hey -o "$SIG" get Title of Window 0 2>/dev/null | grep -q "sample.svg" && break
+    sleep 0.5
+  done
   kill -0 "$QL_PID"
   hey -o "$SIG" get Title of Window 0 2>/dev/null | grep -q "sample.svg"
   e2e_screenshot quicklook_svg
