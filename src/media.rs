@@ -511,6 +511,14 @@ pub struct MediaSession {
     last_frame_gen: u64,
     #[cfg(target_os = "haiku")]
     frame_scratch: Vec<u8>,
+    #[cfg(not(target_os = "haiku"))]
+    stub_position_us: std::sync::atomic::AtomicI64,
+    #[cfg(not(target_os = "haiku"))]
+    stub_playing: std::sync::atomic::AtomicBool,
+    #[cfg(not(target_os = "haiku"))]
+    stub_volume_bits: std::sync::atomic::AtomicU32,
+    #[cfg(not(target_os = "haiku"))]
+    stub_rate_bits: std::sync::atomic::AtomicU32,
 }
 
 // SAFETY: `RenkuMediaSession` in `cpp/media_player_bridge.cpp` owns its own
@@ -520,6 +528,18 @@ pub struct MediaSession {
 unsafe impl Send for MediaSession {}
 
 impl MediaSession {
+    /// Creates an in-memory host playback session for non-Haiku UI tests.
+    #[cfg(not(target_os = "haiku"))]
+    pub fn new_host_stub(info: MediaMetadata) -> Self {
+        Self {
+            info,
+            stub_position_us: std::sync::atomic::AtomicI64::new(0),
+            stub_playing: std::sync::atomic::AtomicBool::new(false),
+            stub_volume_bits: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
+            stub_rate_bits: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
+        }
+    }
+
     pub fn open(path: &Path) -> Option<Self> {
         #[cfg(target_os = "haiku")]
         {
@@ -582,7 +602,8 @@ impl MediaSession {
             sys::renku_ql_media_set_playing(self.handle, i32::from(playing));
         }
         #[cfg(not(target_os = "haiku"))]
-        let _ = playing;
+        self.stub_playing
+            .store(playing, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn seek_us(&self, target_us: i64) {
@@ -592,7 +613,10 @@ impl MediaSession {
             sys::renku_ql_media_seek(self.handle, target_us.max(0));
         }
         #[cfg(not(target_os = "haiku"))]
-        let _ = target_us;
+        self.stub_position_us.store(
+            target_us.clamp(0, self.info.duration_us.max(0)),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -607,7 +631,8 @@ impl MediaSession {
             sys::renku_ql_media_set_volume(self.handle, clamped);
         }
         #[cfg(not(target_os = "haiku"))]
-        let _ = clamped;
+        self.stub_volume_bits
+            .store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn set_rate(&self, rate: f32) {
@@ -622,7 +647,8 @@ impl MediaSession {
             sys::renku_ql_media_set_rate(self.handle, clamped);
         }
         #[cfg(not(target_os = "haiku"))]
-        let _ = clamped;
+        self.stub_rate_bits
+            .store(clamped.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn poll_state(&self) -> MediaPlaybackSnapshot {
@@ -654,8 +680,28 @@ impl MediaSession {
                     frame_height: st.frame_height,
                 };
             }
+            return MediaPlaybackSnapshot::default();
         }
-        MediaPlaybackSnapshot::default()
+        #[cfg(not(target_os = "haiku"))]
+        MediaPlaybackSnapshot {
+            position_us: self
+                .stub_position_us
+                .load(std::sync::atomic::Ordering::Relaxed),
+            duration_us: self.info.duration_us.max(0),
+            playing: self.stub_playing.load(std::sync::atomic::Ordering::Relaxed),
+            finished: false,
+            volume: f32::from_bits(
+                self.stub_volume_bits
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            rate: f32::from_bits(
+                self.stub_rate_bits
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            frame_generation: 0,
+            frame_width: 0,
+            frame_height: 0,
+        }
     }
 
     /// Copies the latest decoded BGRA video frame only when a newer frame is available.

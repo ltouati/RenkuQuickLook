@@ -108,7 +108,7 @@ case_tracker_ipc_qlup_qltg_and_bcopy() {
 
   hey "$SIG" set Active of Window 0 to true >/dev/null 2>&1 || true
   for _ in $(seq 1 8); do
-    clipboard -c >/dev/null 2>&1 || true
+    clipboard -r >/dev/null 2>&1 || true
     hey "$SIG" let View 0 of Window 0 do COPY >/dev/null 2>&1 || true
     sleep 1
     clipboard -p 2>/dev/null | grep -q "RenkuOS QuickLook E2E" && break
@@ -147,7 +147,108 @@ case_tracker_ipc_qlup_qltg_and_bcopy() {
   wait "$QL_PID" || true
 }
 
+case_image_bcopy_and_qltg_toggle() {
+  /boot/system/apps/QuickLook "$FIX/sample.png" < /dev/null > /tmp/ql_img_e2e.log 2>&1 &
+  QL_PID=$!
+  e2e_wait_proc "apps/QuickLook" 15
+  for _ in $(seq 1 15); do
+    hey -o "$SIG" get Title of Window 0 2>/dev/null | grep -q "sample.png" && break
+    sleep 0.5
+  done
+  hey -o "$SIG" get Title of Window 0 2>/dev/null | grep -q "sample.png"
+  sleep 1
+  e2e_screenshot quicklook_png
+
+  hey "$SIG" set Active of Window 0 to true >/dev/null 2>&1 || true
+  CLIP_IMG_OK=0
+  for _ in $(seq 1 8); do
+    clipboard -r >/dev/null 2>&1 || true
+    hey "$SIG" let View 0 of Window 0 do COPY >/dev/null 2>&1 || true
+    sleep 1
+    if clipboard -d 2>/dev/null | grep -q "be:bitmap"; then
+      CLIP_IMG_OK=1
+      break
+    fi
+  done
+  echo "Clipboard debug after PNG B_COPY:"
+  clipboard -d 2>/dev/null | head -n 12 || true
+  test "$CLIP_IMG_OK" -eq 1
+
+  hey "$SIG" qltg with path="$FIX/sample.png" >/dev/null 2>&1
+  CLOSED=0
+  for _ in $(seq 1 20); do
+    if ! kill -0 "$QL_PID" 2>/dev/null; then
+      CLOSED=1
+      break
+    fi
+    sleep 0.3
+  done
+  test "$CLOSED" -eq 1
+  wait "$QL_PID"
+}
+
+case_live_media_session_open_and_clean_shutdown() {
+  # Build a clean 1-second 16kHz 16-bit mono PCM WAV so MediaSession opens a real
+  # BMediaFile + BSoundPlayer and stays active until clean qltg shutdown.
+  {
+    printf 'RIFF\x24\x7d\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3e\x00\x00\x00\x7d\x00\x00\x02\x00\x10\x00data\x00\x7d\x00\x00'
+    dd if=/dev/zero bs=32000 count=1 2>/dev/null
+  } > "$FIX/tone.wav"
+  mimeset -f "$FIX/tone.wav" >/dev/null 2>&1 || true
+
+  /boot/system/apps/QuickLook "$FIX/tone.wav" < /dev/null > /tmp/ql_media_e2e.log 2>&1 &
+  QL_PID=$!
+  e2e_wait_proc "apps/QuickLook" 15
+  for _ in $(seq 1 15); do
+    hey -o "$SIG" get Title of Window 0 2>/dev/null | grep -q "tone.wav" && break
+    sleep 0.5
+  done
+  hey -o "$SIG" get Title of Window 0 2>/dev/null | grep -q "tone.wav"
+  sleep 1
+  e2e_screenshot quicklook_wav
+
+  # Optionally also exercise an MP4 video MediaSession if ffmpeg is installed in the image.
+  CLOSE_TARGET="$FIX/tone.wav"
+  if command -v ffmpeg >/dev/null 2>&1; then
+    if ffmpeg -y -loglevel error -f lavfi -i color=c=blue:s=160x120:d=1 \
+      -f lavfi -i anullsrc=r=16000:cl=mono -t 1 -c:v mpeg4 -pix_fmt yuv420p \
+      "$FIX/clip.mp4" >/dev/null 2>&1 && test -s "$FIX/clip.mp4"; then
+      mimeset -f "$FIX/clip.mp4" >/dev/null 2>&1 || true
+      hey "$SIG" qlup with path="$FIX/clip.mp4" >/dev/null 2>&1
+      for _ in $(seq 1 15); do
+        hey -o "$SIG" get Title of Window 0 2>/dev/null | grep -q "clip.mp4" && break
+        sleep 0.5
+      done
+      kill -0 "$QL_PID"
+      hey -o "$SIG" get Title of Window 0 2>/dev/null | grep -q "clip.mp4"
+      sleep 1
+      e2e_screenshot quicklook_mp4
+      CLOSE_TARGET="$FIX/clip.mp4"
+    fi
+  fi
+
+  # Verify clean MediaSession / BSoundPlayer shutdown without hanging.
+  hey "$SIG" qltg with path="$CLOSE_TARGET" >/dev/null 2>&1
+  CLOSED=0
+  for _ in $(seq 1 30); do
+    if ! kill -0 "$QL_PID" 2>/dev/null; then
+      CLOSED=1
+      break
+    fi
+    sleep 0.3
+  done
+  if [ "$CLOSED" -ne 1 ]; then
+    kill -9 "$QL_PID" 2>/dev/null || true
+    wait "$QL_PID" 2>/dev/null || true
+    echo "ERROR: QuickLook hung during MediaSession shutdown" >&2
+    return 1
+  fi
+  wait "$QL_PID"
+}
+
 e2e_run "CLI --help and 11-format fixture setup (incl. GIF, WAV, PDF, BFS attrs)" case_setup_all_11_fixtures
 e2e_run "Full 11-provider --inspect matrix (IMAGE..METADATA+FONT)" case_inspect_all_11_providers
 e2e_run "Headless GPUI render smoke (--page 2 PDF, SVG, CSV, WAV, TTF)" case_headless_frames_multipage_and_media
 e2e_run "Live Tracker IPC (qlup/qltg live switch, B_COPY clipboard & qltg toggle-close)" case_tracker_ipc_qlup_qltg_and_bcopy
+e2e_run "PNG B_COPY image clipboard (be:bitmap) & clean qltg toggle-close" case_image_bcopy_and_qltg_toggle
+e2e_run "Live WAV/MP4 MediaSession open & clean shutdown without hang" case_live_media_session_open_and_clean_shutdown

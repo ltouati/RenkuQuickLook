@@ -9,7 +9,7 @@ use gpui::{
     InteractiveElement, MouseButton, MouseDownEvent, ParentElement, RenderImage, Styled, Window,
     div, img, px, rgb,
 };
-use renku_kit::{AaCanvas, aa_cache_key, cached_aa_image};
+use renku_kit::{AaCanvas, HaikuTheme, aa_cache_key, cached_aa_image};
 use renku_quicklook::media::{
     MediaControlsState, format_media_timestamp, format_short_duration,
 };
@@ -31,26 +31,73 @@ pub const VOLUME_CAPSULE_H: f32 = 36.0;
 pub const VOLUME_TRACK_W: f32 = 108.0;
 pub const VOLUME_RIGHT_MARGIN: f32 = 16.0;
 pub const VOLUME_PAD_LEFT: f32 = 16.0;
+pub const VOLUME_BORDER: f32 = 1.0;
 
 pub const TRANSPORT_H: f32 = 48.0;
 pub const TRANSPORT_SIDE_MARGIN: f32 = 20.0;
 pub const TRANSPORT_PAD_X: f32 = 14.0;
-pub const TRANSPORT_LEFT_CLUSTER_W: f32 = 170.0;
-pub const TRANSPORT_RIGHT_CLUSTER_W: f32 = 114.0;
+pub const TRANSPORT_BORDER: f32 = 1.0;
+pub const TRANSPORT_GAP: f32 = 10.0;
+pub const TRANSPORT_BTN_W: f32 = 28.0;
+pub const TRANSPORT_TIME_BASE_W: f32 = 46.0;
+pub const TRANSPORT_SPEED_BASE_W: f32 = 36.0;
+
+/// Single-source-of-truth transport capsule cluster metrics shared by both
+/// `render_transport_capsule` layout and `timeline_track_bounds` hit-testing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransportLayoutMetrics {
+    pub font_scale: f32,
+    pub time_w: f32,
+    pub speed_w: f32,
+    pub left_cluster_w: f32,
+    pub right_cluster_w: f32,
+}
+
+/// Computes the HiDPI font scale (`>= 1.0`) from a cached `HaikuTheme`.
+pub fn theme_font_scale(theme: &HaikuTheme) -> f32 {
+    if theme.plain_font_size.is_finite() {
+        (theme.plain_font_size / 12.0).max(1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Computes exact scaled cluster widths for the media transport bar.
+pub fn transport_layout_metrics(font_scale: f32) -> TransportLayoutMetrics {
+    let scale = if font_scale.is_finite() {
+        font_scale.max(1.0)
+    } else {
+        1.0
+    };
+    let time_w = (TRANSPORT_TIME_BASE_W * scale).round();
+    let speed_w = (TRANSPORT_SPEED_BASE_W * scale).round();
+    // Left of scrubber: [-15s] gap [Play] gap [+15s] gap [elapsed] gap
+    let left_cluster_w = 3.0 * TRANSPORT_BTN_W + 4.0 * TRANSPORT_GAP + time_w;
+    // Right of scrubber: gap [duration] gap [speed]
+    let right_cluster_w = 2.0 * TRANSPORT_GAP + time_w + speed_w;
+    TransportLayoutMetrics {
+        font_scale: scale,
+        time_w,
+        speed_w,
+        left_cluster_w,
+        right_cluster_w,
+    }
+}
 
 /// Exact window-space `(left_x, width)` of the top-right volume slider track.
 pub fn volume_track_bounds(stage_left: f32, stage_w: f32) -> (f32, f32) {
     let pill_left = stage_left + stage_w - VOLUME_RIGHT_MARGIN - VOLUME_CAPSULE_W;
-    (pill_left + VOLUME_PAD_LEFT, VOLUME_TRACK_W)
+    (pill_left + VOLUME_BORDER + VOLUME_PAD_LEFT, VOLUME_TRACK_W)
 }
 
 /// Exact window-space `(left_x, width)` of the bottom transport scrubber track.
-pub fn timeline_track_bounds(stage_left: f32, stage_w: f32) -> (f32, f32) {
+pub fn timeline_track_bounds(stage_left: f32, stage_w: f32, font_scale: f32) -> (f32, f32) {
+    let m = transport_layout_metrics(font_scale);
     let pill_left = stage_left + TRANSPORT_SIDE_MARGIN;
     let pill_w = (stage_w - TRANSPORT_SIDE_MARGIN * 2.0).max(320.0);
-    let left = pill_left + TRANSPORT_PAD_X + TRANSPORT_LEFT_CLUSTER_W;
-    let width = (pill_w - TRANSPORT_PAD_X * 2.0 - TRANSPORT_LEFT_CLUSTER_W - TRANSPORT_RIGHT_CLUSTER_W)
-        .max(40.0);
+    let inset = TRANSPORT_BORDER + TRANSPORT_PAD_X;
+    let left = pill_left + inset + m.left_cluster_w;
+    let width = (pill_w - inset * 2.0 - m.left_cluster_w - m.right_cluster_w).max(40.0);
     (left, width)
 }
 
@@ -190,12 +237,14 @@ pub fn cached_speed_gauge_icon() -> Arc<RenderImage> {
 }
 
 /// Renders the shared floating top-right Volume Capsule (slider + speaker mute button).
-pub fn render_volume_capsule<FVol, FMute>(
+pub fn render_volume_capsule<FCapsule, FVol, FMute>(
     controls: &MediaControlsState,
+    on_capsule_down: FCapsule,
     on_volume_down: FVol,
     on_mute_click: FMute,
 ) -> gpui::Div
 where
+    FCapsule: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     FVol: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     FMute: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 {
@@ -219,7 +268,8 @@ where
         .justify_between()
         .gap(px(10.0))
         // Stop clicks from bubbling into the video canvas play/pause click handler
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        // while allowing the caller to dismiss any open toolbar popover.
+        .on_mouse_down(MouseButton::Left, on_capsule_down)
         .child(
             div()
                 .w(px(VOLUME_TRACK_W))
@@ -270,9 +320,11 @@ where
 
 /// Renders the shared floating bottom Transport Bar (`-15s`, `▶/⏸`, `+15s`, time, scrubber, duration, speed).
 #[allow(clippy::too_many_arguments)]
-pub fn render_transport_capsule<FBack, FPlay, FFwd, FScrub, FSpeed>(
+pub fn render_transport_capsule<FCapsule, FBack, FPlay, FFwd, FScrub, FSpeed>(
+    theme: &HaikuTheme,
     controls: &MediaControlsState,
     track_width: f32,
+    on_capsule_down: FCapsule,
     on_skip_back: FBack,
     on_toggle_play: FPlay,
     on_skip_fwd: FFwd,
@@ -280,6 +332,7 @@ pub fn render_transport_capsule<FBack, FPlay, FFwd, FScrub, FSpeed>(
     on_cycle_speed: FSpeed,
 ) -> gpui::Div
 where
+    FCapsule: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     FBack: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     FPlay: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     FFwd: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
@@ -300,11 +353,13 @@ where
     let back_img = cached_skip_arrow_icon(false);
     let fwd_img = cached_skip_arrow_icon(true);
 
-    let font_scale = (renku_kit::HaikuTheme::from_system().plain_font_size / 12.0).max(1.0);
+    let layout = transport_layout_metrics(theme_font_scale(theme));
+    let font_scale = layout.font_scale;
     let speed_el = if controls.is_default_speed() {
         div()
-            .w(px(36.0))
+            .w(px(layout.speed_w))
             .h(px(28.0))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
@@ -312,8 +367,9 @@ where
             .child(img(cached_speed_gauge_icon()).w(px(21.0)).h(px(21.0)))
     } else {
         div()
-            .w(px((36.0 * font_scale).round()))
+            .w(px(layout.speed_w))
             .h(px((24.0 * font_scale).round()))
+            .flex_shrink_0()
             .rounded(px(12.0))
             .bg(rgb(0x4c515d))
             .border_1()
@@ -339,13 +395,14 @@ where
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(10.0))
+        .gap(px(TRANSPORT_GAP))
         // Stop clicks from bubbling into the video canvas play/pause click handler
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        // while allowing the caller to dismiss any open toolbar popover.
+        .on_mouse_down(MouseButton::Left, on_capsule_down)
         // -15s button
         .child(
             div()
-                .w(px(28.0))
+                .w(px(TRANSPORT_BTN_W))
                 .h(px(28.0))
                 .flex_shrink_0()
                 .relative()
@@ -371,7 +428,7 @@ where
         // Play / Pause button
         .child(
             div()
-                .w(px(28.0))
+                .w(px(TRANSPORT_BTN_W))
                 .h(px(28.0))
                 .flex_shrink_0()
                 .flex()
@@ -383,7 +440,7 @@ where
         // +15s button
         .child(
             div()
-                .w(px(28.0))
+                .w(px(TRANSPORT_BTN_W))
                 .h(px(28.0))
                 .flex_shrink_0()
                 .relative()
@@ -409,7 +466,7 @@ where
         // Elapsed timestamp
         .child(
             div()
-                .w(px((46.0 * font_scale).round()))
+                .w(px(layout.time_w))
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .text_right()
@@ -458,7 +515,7 @@ where
         // Total duration timestamp
         .child(
             div()
-                .w(px((46.0 * font_scale).round()))
+                .w(px(layout.time_w))
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .text_left()
@@ -475,6 +532,7 @@ where
 /// `Duration : M:SS` & subtle metadata, and full-width bottom transport bar.
 #[allow(clippy::too_many_arguments)]
 pub fn render_audio_stage(
+    theme: &HaikuTheme,
     artwork: Option<Arc<RenderImage>>,
     title: Option<&str>,
     artist: Option<&str>,
@@ -485,7 +543,7 @@ pub fn render_audio_stage(
     volume_capsule: gpui::Div,
     transport_capsule: gpui::Div,
 ) -> gpui::Div {
-    let font_scale = (renku_kit::HaikuTheme::from_system().plain_font_size / 12.0).max(1.0);
+    let font_scale = theme_font_scale(theme);
     let art_img = artwork.unwrap_or_else(cached_music_note_artwork);
     let mut info_col = div()
         .flex()
@@ -616,6 +674,7 @@ pub fn render_audio_stage(
 /// volume capsule, and floating bottom transport bar overlaid on the lower edge.
 #[allow(clippy::too_many_arguments)]
 pub fn render_video_stage<FCanvasClick>(
+    theme: &HaikuTheme,
     video_frame: Option<(Arc<RenderImage>, u32, u32)>,
     stage_w: f32,
     stage_h: f32,
@@ -638,7 +697,7 @@ where
             .justify_center()
             .child(img(handle).w(px(draw_w)).h(px(draw_h)))
     } else {
-        let font_scale = (renku_kit::HaikuTheme::from_system().plain_font_size / 12.0).max(1.0);
+        let font_scale = theme_font_scale(theme);
         div()
             .size_full()
             .flex()
@@ -672,4 +731,61 @@ where
                 .right(px(TRANSPORT_SIDE_MARGIN))
                 .child(transport_capsule),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeline_track_bounds_match_scaled_transport_layout_at_1x_1_5x_and_2x() {
+        let stage_left = 10.0;
+        let stage_w = 920.0;
+        let pill_left = stage_left + TRANSPORT_SIDE_MARGIN;
+        let pill_w = stage_w - TRANSPORT_SIDE_MARGIN * 2.0;
+        let inset = TRANSPORT_BORDER + TRANSPORT_PAD_X;
+
+        for &(scale, expected_left_cluster, expected_right_cluster) in &[
+            (1.0f32, 170.0f32, 102.0f32),
+            (1.5, 193.0, 143.0),
+            (2.0, 216.0, 184.0),
+        ] {
+            let m = transport_layout_metrics(scale);
+            assert_eq!(m.left_cluster_w, expected_left_cluster);
+            assert_eq!(m.right_cluster_w, expected_right_cluster);
+
+            let (left, width) = timeline_track_bounds(stage_left, stage_w, scale);
+            assert_eq!(left, pill_left + inset + expected_left_cluster);
+            assert_eq!(
+                width,
+                pill_w - inset * 2.0 - expected_left_cluster - expected_right_cluster
+            );
+            // Total occupied width inside pill matches pill_w exactly with zero drift.
+            let total = inset + m.left_cluster_w + width + m.right_cluster_w + inset;
+            assert!((total - pill_w).abs() < 1e-4);
+        }
+
+        // Non-finite or sub-1.0 font scales clamp safely to 1.0x.
+        assert_eq!(
+            timeline_track_bounds(stage_left, stage_w, 0.5),
+            timeline_track_bounds(stage_left, stage_w, 1.0)
+        );
+        assert_eq!(
+            timeline_track_bounds(stage_left, stage_w, f32::NAN),
+            timeline_track_bounds(stage_left, stage_w, 1.0)
+        );
+    }
+
+    #[test]
+    fn theme_font_scale_derives_from_theme_without_system_query() {
+        let mut theme = HaikuTheme::light();
+        theme.plain_font_size = 12.0;
+        assert!((theme_font_scale(&theme) - 1.0).abs() < 1e-5);
+        theme.plain_font_size = 18.0;
+        assert!((theme_font_scale(&theme) - 1.5).abs() < 1e-5);
+        theme.plain_font_size = 24.0;
+        assert!((theme_font_scale(&theme) - 2.0).abs() < 1e-5);
+        theme.plain_font_size = f32::NAN;
+        assert!((theme_font_scale(&theme) - 1.0).abs() < 1e-5);
+    }
 }

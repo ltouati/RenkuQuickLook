@@ -7,7 +7,7 @@
 
 use crate::media_ui::{
     render_audio_stage, render_transport_capsule, render_video_stage, render_volume_capsule,
-    timeline_track_bounds, volume_track_bounds,
+    theme_font_scale, timeline_track_bounds, volume_track_bounds,
 };
 use gpui::{
     ClipboardItem, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
@@ -412,6 +412,8 @@ pub struct QuickLookView {
     media_cover_art: Option<Arc<RenderImage>>,
     media_scrub_bounds: (f32, f32),
     media_volume_bounds: (f32, f32),
+    #[cfg(test)]
+    quit_requests: usize,
 }
 
 impl Drop for QuickLookView {
@@ -589,6 +591,8 @@ impl QuickLookView {
             media_cover_art: None,
             media_scrub_bounds: (200.0, 400.0),
             media_volume_bounds: (640.0, 108.0),
+            #[cfg(test)]
+            quit_requests: 0,
         };
         let target = view.siblings.current_path().to_path_buf();
         view.start_load(&target, initial_page, cx);
@@ -1295,6 +1299,10 @@ impl QuickLookView {
     }
 
     fn quit_cleanly(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.quit_requests += 1;
+        }
         self.runner.cancel_current();
         self.loading = None;
         self.media_session = None;
@@ -1304,6 +1312,11 @@ impl QuickLookView {
 
     fn open_current(&mut self, cx: &mut Context<Self>) {
         // Cancel pending decode and stop inline media playback before handing off.
+        #[cfg(test)]
+        {
+            self.quit_requests += 1;
+        }
+        self.open_with_open = false;
         self.runner.cancel_current();
         self.loading = None;
         self.media_session = None;
@@ -1351,13 +1364,17 @@ impl QuickLookView {
         let cmd_mod = event.keystroke.modifiers.alt
             || event.keystroke.modifiers.control
             || event.keystroke.modifiers.platform;
+        if self.open_with_open {
+            if event.keystroke.key.as_str() == "escape" {
+                self.open_with_open = false;
+                cx.notify();
+            }
+            return;
+        }
         match event.keystroke.key.as_str() {
             "space" => self.quit_cleanly(cx),
             "escape" => {
-                if self.open_with_open {
-                    self.open_with_open = false;
-                    cx.notify();
-                } else if window.is_fullscreen() {
+                if window.is_fullscreen() {
                     window.toggle_fullscreen();
                     cx.notify();
                 } else {
@@ -1398,13 +1415,13 @@ impl QuickLookView {
                 }
                 cx.notify();
             }
-            "k" | "p" => {
+            "k" | "p" if !cmd_mod => {
                 if self.is_media_document() {
                     self.toggle_media_play();
                     cx.notify();
                 }
             }
-            "m" => {
+            "m" if !cmd_mod => {
                 if self.is_media_document() {
                     self.toggle_media_mute();
                     cx.notify();
@@ -1954,14 +1971,23 @@ impl QuickLookView {
                 let stage_left = 10.0;
                 let stage_w = (vp_w - 20.0).max(280.0);
                 let stage_h = (vp_h - 14.0).max(160.0);
+                let font_scale = theme_font_scale(&self.theme);
                 self.media_volume_bounds = volume_track_bounds(stage_left, stage_w);
-                self.media_scrub_bounds = timeline_track_bounds(stage_left, stage_w);
+                self.media_scrub_bounds = timeline_track_bounds(stage_left, stage_w, font_scale);
                 let scrub_w = self.media_scrub_bounds.1;
 
                 let volume_capsule = render_volume_capsule(
                     &self.media_controls,
+                    cx.listener(|this, _ev: &MouseDownEvent, _win, cx| {
+                        cx.stop_propagation();
+                        if this.open_with_open {
+                            this.open_with_open = false;
+                            cx.notify();
+                        }
+                    }),
                     cx.listener(|this, ev: &MouseDownEvent, _win, cx| {
                         cx.stop_propagation();
+                        this.open_with_open = false;
                         this.media_controls.dragging_volume = true;
                         let frac = scrub_fraction(
                             f32::from(ev.position.x),
@@ -1973,31 +1999,44 @@ impl QuickLookView {
                     }),
                     cx.listener(|this, _ev: &MouseDownEvent, _win, cx| {
                         cx.stop_propagation();
+                        this.open_with_open = false;
                         this.toggle_media_mute();
                         cx.notify();
                     }),
                 );
 
                 let transport_capsule = render_transport_capsule(
+                    &self.theme,
                     &self.media_controls,
                     scrub_w,
                     cx.listener(|this, _ev: &MouseDownEvent, _win, cx| {
                         cx.stop_propagation();
+                        if this.open_with_open {
+                            this.open_with_open = false;
+                            cx.notify();
+                        }
+                    }),
+                    cx.listener(|this, _ev: &MouseDownEvent, _win, cx| {
+                        cx.stop_propagation();
+                        this.open_with_open = false;
                         this.skip_media_by(-SKIP_INTERVAL_US);
                         cx.notify();
                     }),
                     cx.listener(|this, _ev: &MouseDownEvent, _win, cx| {
                         cx.stop_propagation();
+                        this.open_with_open = false;
                         this.toggle_media_play();
                         cx.notify();
                     }),
                     cx.listener(|this, _ev: &MouseDownEvent, _win, cx| {
                         cx.stop_propagation();
+                        this.open_with_open = false;
                         this.skip_media_by(SKIP_INTERVAL_US);
                         cx.notify();
                     }),
                     cx.listener(|this, ev: &MouseDownEvent, _win, cx| {
                         cx.stop_propagation();
+                        this.open_with_open = false;
                         this.media_controls.scrubbing_timeline = true;
                         let frac = scrub_fraction(
                             f32::from(ev.position.x),
@@ -2012,6 +2051,7 @@ impl QuickLookView {
                     }),
                     cx.listener(|this, _ev: &MouseDownEvent, _win, cx| {
                         cx.stop_propagation();
+                        this.open_with_open = false;
                         this.cycle_media_speed();
                         cx.notify();
                     }),
@@ -2047,6 +2087,7 @@ impl QuickLookView {
                             None
                         };
                         render_audio_stage(
+                            &self.theme,
                             self.media_cover_art.clone(),
                             title.as_deref(),
                             artist.as_deref(),
@@ -2059,11 +2100,13 @@ impl QuickLookView {
                         )
                     }
                     MediaKind::Video => render_video_stage(
+                        &self.theme,
                         self.media_video_frame.clone(),
                         stage_w,
                         stage_h,
                         self.catalog.tr("Playback unavailable"),
                         cx.listener(|this, _ev: &MouseDownEvent, _win, cx| {
+                            this.open_with_open = false;
                             this.toggle_media_play();
                             cx.notify();
                         }),
@@ -2154,17 +2197,20 @@ impl QuickLookView {
                 vp_h,
                 move |delta, _win, app| {
                     entity.update(app, |this, cx| {
+                        this.open_with_open = false;
                         this.scrollbar.scroll_by(delta);
                         cx.notify();
                     });
                 },
                 move |delta, _win, app| {
                     entity_page.update(app, |this, cx| {
+                        this.open_with_open = false;
                         this.scrollbar.scroll_by(delta);
                         cx.notify();
                     });
                 },
                 cx.listener(|this, ev: &MouseDownEvent, _win, cx| {
+                    this.open_with_open = false;
                     this.scrollbar.begin_drag(f32::from(ev.position.y));
                     cx.notify();
                 }),
@@ -2325,6 +2371,8 @@ impl Render for QuickLookView {
                 toggle_label,
                 ButtonStyle::Compact,
                 cx.listener(|this, _ev, _win, cx| {
+                    cx.stop_propagation();
+                    this.open_with_open = false;
                     this.show_source = !this.show_source;
                     this.scrollbar.offset = 0;
                     cx.notify();
@@ -2344,6 +2392,7 @@ impl Render for QuickLookView {
                         div().child("<"),
                         cx.listener(|this, _ev, _win, cx| {
                             cx.stop_propagation();
+                            this.open_with_open = false;
                             this.step_pdf_page(-1, cx);
                             cx.notify();
                         }),
@@ -2354,6 +2403,7 @@ impl Render for QuickLookView {
                         div().child(">"),
                         cx.listener(|this, _ev, _win, cx| {
                             cx.stop_propagation();
+                            this.open_with_open = false;
                             this.step_pdf_page(1, cx);
                             cx.notify();
                         }),
@@ -2373,6 +2423,7 @@ impl Render for QuickLookView {
                         div().child("-"),
                         cx.listener(|this, _ev, _win, cx| {
                             cx.stop_propagation();
+                            this.open_with_open = false;
                             this.apply_zoom_step(-1);
                             cx.notify();
                         }),
@@ -2383,6 +2434,7 @@ impl Render for QuickLookView {
                         div().child(format!("{}%", self.pan_zoom.zoom_percent)),
                         cx.listener(|this, _ev, _win, cx| {
                             cx.stop_propagation();
+                            this.open_with_open = false;
                             this.reset_zoom();
                             cx.notify();
                         }),
@@ -2393,6 +2445,7 @@ impl Render for QuickLookView {
                         div().child("+"),
                         cx.listener(|this, _ev, _win, cx| {
                             cx.stop_propagation();
+                            this.open_with_open = false;
                             this.apply_zoom_step(1);
                             cx.notify();
                         }),
@@ -2729,5 +2782,956 @@ mod tests {
         assert!(should_request_animation_frame(false, false, true, false));
         assert!(should_request_animation_frame(false, false, false, true));
         assert!(should_request_animation_frame(true, false, false, true));
+    }
+
+    mod headless_ui {
+        use super::*;
+        use gpui::{
+            AppContext, Application, Bounds, Keystroke, Modifiers, PlatformInput, Point,
+            ScrollSource, TouchPhase, WindowBounds, WindowOptions, size,
+        };
+        use gpui_renku::RenkuPlatform;
+        use renku_quicklook::media::MediaMetadata;
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        fn mouse_down(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+            PlatformInput::MouseDown(MouseDownEvent {
+                button,
+                position: Point::new(px(x), px(y)),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            })
+        }
+
+        fn mouse_move(pressed: Option<MouseButton>, x: f32, y: f32) -> PlatformInput {
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: Point::new(px(x), px(y)),
+                pressed_button: pressed,
+                modifiers: Modifiers::default(),
+            })
+        }
+
+        fn mouse_up(button: MouseButton, x: f32, y: f32) -> PlatformInput {
+            PlatformInput::MouseUp(MouseUpEvent {
+                button,
+                position: Point::new(px(x), px(y)),
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            })
+        }
+
+        fn scroll_wheel(x: f32, y: f32, delta_y_px: f32) -> PlatformInput {
+            PlatformInput::Scroll(ScrollEvent {
+                position: Point::new(px(x), px(y)),
+                delta: ScrollDelta::Pixels(Point::new(px(0.0), px(delta_y_px))),
+                modifiers: Modifiers::default(),
+                touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
+            })
+        }
+
+        fn key_down(key: &str) -> PlatformInput {
+            key_down_full(key, None, Modifiers::default())
+        }
+
+        fn key_down_char(key: &str, ch: &str) -> PlatformInput {
+            key_down_full(key, Some(ch), Modifiers::default())
+        }
+
+        fn key_down_full(key: &str, key_char: Option<&str>, modifiers: Modifiers) -> PlatformInput {
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers,
+                    key: key.to_string(),
+                    key_char: key_char.map(str::to_string),
+                },
+                is_held: false,
+                prefer_character_input: false,
+            })
+        }
+
+        fn alt_mod() -> Modifiers {
+            Modifiers {
+                alt: true,
+                ..Modifiers::default()
+            }
+        }
+
+        fn ctrl_mod() -> Modifiers {
+            Modifiers {
+                control: true,
+                ..Modifiers::default()
+            }
+        }
+
+        fn write_two_page_pdf(path: &Path) {
+            let pdf = b"%PDF-1.4\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj\n\
+4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj\n\
+xref\n\
+0 5\n\
+0000000000 65535 f \n\
+0000000009 00000 n \n\
+0000000058 00000 n \n\
+0000000121 00000 n \n\
+0000000191 00000 n \n\
+trailer << /Size 5 /Root 1 0 R >>\n\
+startxref\n\
+261\n\
+%%EOF\n";
+            std::fs::write(path, pdf).unwrap();
+        }
+
+        fn write_valid_wav(path: &Path) {
+            // Minimal valid PCM WAV header (16-bit mono 44.1kHz, 44 bytes header + 4410 bytes data)
+            let data_len: u32 = 4410;
+            let riff_len: u32 = 36 + data_len;
+            let mut wav = Vec::with_capacity(44 + data_len as usize);
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&riff_len.to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+            wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+            wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+            wav.extend_from_slice(&44100u32.to_le_bytes()); // sample rate
+            wav.extend_from_slice(&88200u32.to_le_bytes()); // byte rate
+            wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+            wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&data_len.to_le_bytes());
+            wav.resize(44 + data_len as usize, 0);
+            std::fs::write(path, wav).unwrap();
+        }
+
+        fn make_temp_dir(tag: &str) -> PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "renku_ql_ui_test_{}_{}",
+                tag,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn keyboard_and_toolbar_state_machine_navigation_pdf_zoom_pan_source_copy_and_layered_escape()
+        {
+            let dir = make_temp_dir("state_machine");
+            let md_path = dir.join("01_readme.md");
+            let csv_path = dir.join("02_data.csv");
+            let svg_path = dir.join("03_icon.svg");
+            let pdf_path = dir.join("04_multi.pdf");
+
+            std::fs::write(&md_path, "# QuickLook Test\n\n- Bullet one\n- Bullet two\n").unwrap();
+            std::fs::write(&csv_path, "ColA,ColB\n1,Alpha\n2,Beta\n").unwrap();
+            std::fs::write(
+                &svg_path,
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"240\" height=\"240\"><rect width=\"240\" height=\"240\" fill=\"#336698\"/></svg>",
+            )
+            .unwrap();
+            write_two_page_pdf(&pdf_path);
+
+            let platform = RenkuPlatform::new_headless_software(2);
+            let passed = Rc::new(Cell::new(false));
+            let passed_app = passed.clone();
+            let quit_count = Rc::new(Cell::new(0usize));
+            let quit_count_app = quit_count.clone();
+
+            Application::with_platform(platform).run(move |cx| {
+                let q = quit_count_app.clone();
+                cx.on_app_quit(move |_| {
+                    q.set(q.get() + 1);
+                    async {}
+                })
+                .detach();
+
+                let bounds = Bounds::centered(None, size(px(940.0), px(620.0)), cx);
+                let init_path = md_path.clone();
+                let open_task = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: None,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let theme = HaikuTheme::light();
+                        let catalog = Catalog::for_locale("en");
+                        cx.new(|cx| {
+                            QuickLookView::new(init_path, 0, false, catalog, theme, window, cx)
+                        })
+                    },
+                );
+
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let any_win: gpui::AnyWindowHandle = handle.into();
+                    let draw = |cx: &mut gpui::AsyncApp| {
+                        let _ = cx.update_window(any_win, |_, window, cx| {
+                            let _ = window.draw(cx);
+                        });
+                    };
+                    let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                        let _ = cx.update_window(any_win, |_, window, cx| {
+                            window.dispatch_event(ev, cx);
+                        });
+                    };
+
+                    draw(cx);
+
+                    // 1. Starts on 01_readme.md: Source/Preview toggle + Alt+C Copy HUD
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert_eq!(view.siblings.current_path(), md_path.as_path());
+                        assert!(!view.show_source);
+                        assert!(!view.is_copied_active());
+                    });
+                    // Click Source button (toolbar right side, left of Copy/Fullscreen/Open)
+                    dispatch(cx, mouse_down(MouseButton::Left, 600.0, 26.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(view.show_source, "clicking Source button must toggle show_source");
+                    });
+                    draw(cx);
+                    // Click Preview button to toggle back
+                    dispatch(cx, mouse_down(MouseButton::Left, 600.0, 26.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(!view.show_source, "clicking Preview button must return to rendered view");
+                    });
+
+                    // Alt+C triggers Copy + Copied HUD
+                    dispatch(cx, key_down_full("c", Some("c"), alt_mod()));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(view.is_copied_active(), "Alt+C must activate Copied HUD");
+                        view.copied_until = None;
+                    });
+                    draw(cx);
+                    // Copy toolbar button also activates Copied HUD
+                    dispatch(cx, mouse_down(MouseButton::Left, 680.0, 26.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(view.is_copied_active(), "Copy toolbar button must activate Copied HUD");
+                    });
+
+                    // 2. Down switches sibling to 02_data.csv; Source/Preview toggle works on CSV
+                    dispatch(cx, key_down("down"));
+                    draw(cx);
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert_eq!(view.siblings.current_path(), csv_path.as_path());
+                        assert!(!view.show_source);
+                    });
+                    dispatch(cx, mouse_down(MouseButton::Left, 600.0, 26.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(view.show_source, "CSV Source button must toggle show_source");
+                    });
+                    draw(cx);
+
+                    // 3. Down switches sibling to 03_icon.svg; Source/Preview toggle works on SVG
+                    dispatch(cx, key_down("down"));
+                    draw(cx);
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert_eq!(view.siblings.current_path(), svg_path.as_path());
+                        assert!(!view.show_source);
+                    });
+                    // SVG has Zoom controls to the right of Source button, so Source is around x=485
+                    dispatch(cx, mouse_down(MouseButton::Left, 485.0, 26.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(view.show_source, "SVG Source button must toggle show_source");
+                    });
+                    draw(cx);
+                    // Back to SVG preview
+                    dispatch(cx, mouse_down(MouseButton::Left, 600.0, 26.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(!view.show_source);
+                    });
+
+                    // 4. Down switches sibling to 04_multi.pdf; Left/Right & toolbar </> step pages
+                    dispatch(cx, key_down("down"));
+                    draw(cx);
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert_eq!(view.siblings.current_path(), pdf_path.as_path());
+                        assert_eq!(view.pdf_page, 0);
+                    });
+                    dispatch(cx, key_down("right"));
+                    draw(cx);
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert_eq!(view.pdf_page, 1, "Right arrow must advance PDF to page 2");
+                    });
+                    dispatch(cx, key_down("left"));
+                    draw(cx);
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert_eq!(view.pdf_page, 0, "Left arrow must step PDF back to page 1");
+                    });
+
+                    // 5. +/-/0 zoom + drag-pan on PDF
+                    dispatch(cx, key_down_char("+", "+"));
+                    dispatch(cx, key_down_char("+", "+"));
+                    dispatch(cx, key_down_char("+", "+"));
+                    draw(cx);
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(view.pan_zoom.zoom_percent > 150, "zoom must exceed 150%");
+                        assert!(view.pan_zoom.can_pan(), "zoomed PDF must be pannable");
+                    });
+                    // Drag-pan inside viewport
+                    dispatch(cx, mouse_down(MouseButton::Left, 450.0, 320.0));
+                    dispatch(cx, mouse_move(Some(MouseButton::Left), 410.0, 280.0));
+                    dispatch(cx, mouse_up(MouseButton::Left, 410.0, 280.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(
+                            view.pan_zoom.pan_x.abs() > 1.0 || view.pan_zoom.pan_y.abs() > 1.0,
+                            "dragging zoomed sheet must update pan offset"
+                        );
+                    });
+                    // '-' steps zoom down; '0' resets zoom & pan
+                    let zoom_before_minus =
+                        handle.update(cx, |view, _, _| view.pan_zoom.zoom_percent).unwrap();
+                    dispatch(cx, key_down_char("-", "-"));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(view.pan_zoom.zoom_percent < zoom_before_minus);
+                    });
+                    dispatch(cx, key_down_char("0", "0"));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert_eq!(view.pan_zoom.zoom_percent, 100);
+                        assert_eq!(view.pan_zoom.pan_x, 0.0);
+                        assert_eq!(view.pan_zoom.pan_y, 0.0);
+                    });
+
+                    // Up switches back to 03_icon.svg
+                    dispatch(cx, key_down("up"));
+                    draw(cx);
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert_eq!(view.siblings.current_path(), svg_path.as_path());
+                    });
+
+                    // 6. Escape layered dismissal: Open With -> Fullscreen -> Quit
+                    dispatch(cx, key_down("f"));
+                    let is_fs = cx
+                        .update_window(any_win, |_, win, _| win.is_fullscreen())
+                        .unwrap();
+                    assert!(is_fs, "f key must enter fullscreen");
+                    draw(cx);
+
+                    // Open the Open With popover via chevron click
+                    dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(view.open_with_open, "chevron must open Open With popover");
+                    });
+                    draw(cx);
+
+                    // 1st Escape: dismisses Open With only (remains fullscreen, does not quit)
+                    dispatch(cx, key_down("escape"));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(!view.open_with_open, "1st Escape must dismiss Open With");
+                        assert_eq!(view.quit_requests, 0, "1st Escape must not quit");
+                    });
+                    let is_fs_after_1 = cx
+                        .update_window(any_win, |_, win, _| win.is_fullscreen())
+                        .unwrap();
+                    assert!(is_fs_after_1, "1st Escape must keep fullscreen active");
+
+                    // 2nd Escape: exits fullscreen (does not quit)
+                    dispatch(cx, key_down("escape"));
+                    let is_fs_after_2 = cx
+                        .update_window(any_win, |_, win, _| win.is_fullscreen())
+                        .unwrap();
+                    assert!(!is_fs_after_2, "2nd Escape must exit fullscreen");
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert_eq!(view.quit_requests, 0, "2nd Escape must not quit");
+                    });
+
+                    // 3rd Escape: quits cleanly
+                    dispatch(cx, key_down("escape"));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert_eq!(view.quit_requests, 1, "3rd Escape must quit");
+                    });
+
+                    passed_app.set(true);
+                })
+                .detach();
+            });
+
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(passed.get(), "headless state-machine test did not finish");
+            assert_eq!(quit_count.get(), 1, "on_app_quit must fire once on final Escape");
+        }
+
+        #[test]
+        fn open_with_popover_dismisses_on_toolbar_clicks_outside_click_escape_and_guards_keys() {
+            let dir = make_temp_dir("open_with");
+            let pdf_path = dir.join("01_multi.pdf");
+            let md_path = dir.join("02_notes.md");
+            write_two_page_pdf(&pdf_path);
+            std::fs::write(&md_path, "# Notes\n\nBody text\n").unwrap();
+
+            let platform = RenkuPlatform::new_headless_software(2);
+            let passed = Rc::new(Cell::new(false));
+            let passed_app = passed.clone();
+            let quit_count = Rc::new(Cell::new(0usize));
+            let quit_count_app = quit_count.clone();
+
+            Application::with_platform(platform).run(move |cx| {
+                let q = quit_count_app.clone();
+                cx.on_app_quit(move |_| {
+                    q.set(q.get() + 1);
+                    async {}
+                })
+                .detach();
+
+                let bounds = Bounds::centered(None, size(px(940.0), px(620.0)), cx);
+                let init_path = pdf_path.clone();
+                let open_task = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: None,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let theme = HaikuTheme::light();
+                        let catalog = Catalog::for_locale("en");
+                        cx.new(|cx| {
+                            QuickLookView::new(init_path, 0, false, catalog, theme, window, cx)
+                        })
+                    },
+                );
+
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let any_win: gpui::AnyWindowHandle = handle.into();
+                    let draw = |cx: &mut gpui::AsyncApp| {
+                        let _ = cx.update_window(any_win, |_, window, cx| {
+                            let _ = window.draw(cx);
+                        });
+                    };
+                    let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                        let _ = cx.update_window(any_win, |_, window, cx| {
+                            window.dispatch_event(ev, cx);
+                        });
+                    };
+
+                    draw(cx);
+
+                    // Open popover via chevron
+                    dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(view.open_with_open);
+                    });
+                    draw(cx);
+
+                    // While open_with_open is true, Space/Enter/Up/Down must NOT quit/open/switch
+                    dispatch(cx, key_down("space"));
+                    dispatch(cx, key_down("enter"));
+                    dispatch(cx, key_down("down"));
+                    dispatch(cx, key_down("up"));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert_eq!(
+                            view.siblings.current_path(),
+                            pdf_path.as_path(),
+                            "Up/Down must NOT switch siblings while Open With popover is open"
+                        );
+                        assert!(view.open_with_open, "popover should stay open until Escape or click");
+                        assert_eq!(
+                            view.quit_requests, 0,
+                            "Space/Enter must NOT quit/open while Open With popover is open"
+                        );
+                    });
+
+                    // Clicking PDF '<' at page 0 (no-op page boundary) MUST still dismiss Open With
+                    dispatch(cx, mouse_down(MouseButton::Left, 480.0, 26.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(!view.open_with_open, "PDF '<' click must dismiss Open With");
+                    });
+                    draw(cx);
+
+                    // Re-open and click PDF '>'
+                    dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                    draw(cx);
+                    dispatch(cx, mouse_down(MouseButton::Left, 510.0, 26.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert_eq!(view.pdf_page, 1);
+                        assert!(!view.open_with_open, "PDF '>' click must dismiss Open With");
+                    });
+                    draw(cx);
+
+                    // Re-open and click Zoom '+'
+                    dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                    draw(cx);
+                    dispatch(cx, mouse_down(MouseButton::Left, 625.0, 26.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(view.pan_zoom.zoom_percent > 100);
+                        assert!(!view.open_with_open, "Zoom '+' click must dismiss Open With");
+                    });
+                    draw(cx);
+
+                    // Re-open and click Zoom '-'
+                    dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                    draw(cx);
+                    dispatch(cx, mouse_down(MouseButton::Left, 545.0, 26.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(!view.open_with_open, "Zoom '-' click must dismiss Open With");
+                    });
+                    draw(cx);
+
+                    // Re-open and click Zoom '%'
+                    dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                    draw(cx);
+                    dispatch(cx, mouse_down(MouseButton::Left, 585.0, 26.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert_eq!(view.pan_zoom.zoom_percent, 100);
+                        assert!(!view.open_with_open, "Zoom '%' click must dismiss Open With");
+                    });
+                    draw(cx);
+
+                    // Switch to Markdown and verify Source button dismisses Open With
+                    dispatch(cx, key_down("down"));
+                    draw(cx);
+                    dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                    draw(cx);
+                    dispatch(cx, mouse_down(MouseButton::Left, 600.0, 26.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(view.show_source);
+                        assert!(!view.open_with_open, "Source button click must dismiss Open With");
+                    });
+                    draw(cx);
+
+                    // Re-open and verify Copy & Fullscreen dismiss Open With
+                    dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                    draw(cx);
+                    dispatch(cx, mouse_down(MouseButton::Left, 680.0, 26.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(!view.open_with_open, "Copy click must dismiss Open With");
+                    });
+                    draw(cx);
+
+                    dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                    draw(cx);
+                    dispatch(cx, mouse_down(MouseButton::Left, 765.0, 26.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(!view.open_with_open, "Fullscreen click must dismiss Open With");
+                    });
+                    draw(cx);
+
+                    // Outside click in viewport dismisses Open With
+                    dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                    draw(cx);
+                    dispatch(cx, mouse_down(MouseButton::Left, 200.0, 300.0));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(!view.open_with_open, "outside click must dismiss Open With");
+                    });
+                    draw(cx);
+
+                    // Escape dismisses Open With
+                    dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                    draw(cx);
+                    dispatch(cx, key_down("escape"));
+                    let _ = handle.update(cx, |view, _, _| {
+                        assert!(!view.open_with_open, "Escape must dismiss Open With");
+                    });
+
+                    passed_app.set(true);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(passed.get(), "open_with popover test did not finish");
+        }
+
+        #[test]
+        fn media_controls_playback_scrub_volume_shortcuts_and_hidpi_alignment() {
+            let dir = make_temp_dir("media_controls");
+            let wav_path = dir.join("track.wav");
+            write_valid_wav(&wav_path);
+
+            let duration_us: i64 = 120_000_000; // 2:00
+
+            for &(plain_font_size, scale_label) in
+                &[(12.0f32, "1.0x"), (18.0f32, "1.5x"), (24.0f32, "2.0x")]
+            {
+                let platform = RenkuPlatform::new_headless_software(2);
+                let passed = Rc::new(Cell::new(false));
+                let passed_app = passed.clone();
+                let init_path = wav_path.clone();
+
+                Application::with_platform(platform).run(move |cx| {
+                    let bounds = Bounds::centered(None, size(px(940.0), px(620.0)), cx);
+                    let open_task = cx.open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            titlebar: None,
+                            ..Default::default()
+                        },
+                        move |window, cx| {
+                            let mut theme = HaikuTheme::light();
+                            theme.plain_font_size = plain_font_size;
+                            let catalog = Catalog::for_locale("en");
+                            cx.new(|cx| {
+                                let mut view = QuickLookView::new(
+                                    init_path, 0, false, catalog, theme, window, cx,
+                                );
+                                // Attach host MediaSession stub so Play/Pause & poll_state work
+                                view.media_session = Some(MediaSession::new_host_stub(
+                                    MediaMetadata {
+                                        has_audio: true,
+                                        has_video: false,
+                                        duration_us,
+                                        audio_sample_rate: 44100,
+                                        audio_channels: 2,
+                                        codec_summary: "PCM".to_string(),
+                                        ..MediaMetadata::default()
+                                    },
+                                ));
+                                view.media_controls = MediaControlsState::new(duration_us);
+                                view
+                            })
+                        },
+                    );
+
+                    cx.spawn(async move |cx| {
+                        let handle = open_task.await.unwrap();
+                        let any_win: gpui::AnyWindowHandle = handle.into();
+                        let draw = |cx: &mut gpui::AsyncApp| {
+                            let _ = cx.update_window(any_win, |_, window, cx| {
+                                let _ = window.draw(cx);
+                            });
+                        };
+                        let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                            let _ = cx.update_window(any_win, |_, window, cx| {
+                                window.dispatch_event(ev, cx);
+                            });
+                        };
+
+                        draw(cx);
+                        // Ensure synthetic HiDPI font_size survives any initial
+                        // window appearance callback in headless mode.
+                        let _ = handle.update(cx, |view, _, _| {
+                            view.theme.plain_font_size = plain_font_size;
+                        });
+                        draw(cx);
+
+                        // Exact geometry of Audio stage in 940x620 window:
+                        // Top toolbar = 52px + separator 2px + vp py(6) + bevel(1) + border(1) = 62px
+                        // Bottom status = 30px + separator 2px + vp py(6) + bevel(1) + border(1) = 40px
+                        // Stage top = 62, bottom = 580; stage_left = 10, stage_w = 920
+                        // Volume capsule: top = 62 + 14 = 76, h = 36 -> center y = 94
+                        //   right edge = 930 - 16 = 914; pill_left = 914 - 176 = 738
+                        //   volume track: x = 738 + 1 + 16 = 755, w = 108 -> [755..863]
+                        //   speaker icon: x = 863 + 10 = 873, w = 24 -> center x = 885
+                        // Transport capsule: bottom = 580 - 16 = 564, h = 48 -> y = [516..564], center y = 540
+                        //   pill_left = 10 + 20 = 30, pill_w = 920 - 40 = 880
+                        //   inner_left = 30 + 1 + 14 = 45
+                        //   -15s: [45..73], center 59
+                        //   Play/Pause: [83..111], center 97
+                        //   +15s: [121..149], center 135
+                        let font_scale = (plain_font_size / 12.0).max(1.0);
+                        let time_w = (46.0 * font_scale).round();
+                        let speed_w = (36.0 * font_scale).round();
+                        let left_cluster_w = 3.0 * 28.0 + 4.0 * 10.0 + time_w;
+                        let right_cluster_w = 2.0 * 10.0 + time_w + speed_w;
+                        let true_scrub_left = 30.0 + 15.0 + left_cluster_w;
+                        let true_scrub_w = 880.0 - 30.0 - left_cluster_w - right_cluster_w;
+                        let speed_center_x = 30.0 + 880.0 - 15.0 - speed_w * 0.5;
+
+                        // 1. Click Play/Pause button
+                        dispatch(cx, mouse_down(MouseButton::Left, 97.0, 540.0));
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert!(view.media_controls.playing, "{scale_label}: Play click must start playback");
+                        });
+                        draw(cx);
+                        // 'k' and 'p' without modifiers toggle play/pause; Ctrl+P / Alt+K do NOT
+                        dispatch(cx, key_down_full("p", Some("p"), ctrl_mod()));
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert!(
+                                view.media_controls.playing,
+                                "{scale_label}: Ctrl+P must NOT toggle playback"
+                            );
+                        });
+                        dispatch(cx, key_down_full("k", Some("k"), alt_mod()));
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert!(
+                                view.media_controls.playing,
+                                "{scale_label}: Alt+K must NOT toggle playback"
+                            );
+                        });
+                        dispatch(cx, key_down("k"));
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert!(!view.media_controls.playing, "{scale_label}: k must pause");
+                        });
+                        dispatch(cx, key_down("p"));
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert!(view.media_controls.playing, "{scale_label}: p must resume");
+                        });
+
+                        // 2. Click +15s and -15s buttons
+                        dispatch(cx, mouse_down(MouseButton::Left, 135.0, 540.0));
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert_eq!(view.media_controls.position_us, 15_000_000);
+                        });
+                        dispatch(cx, mouse_down(MouseButton::Left, 135.0, 540.0));
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert_eq!(view.media_controls.position_us, 30_000_000);
+                        });
+                        dispatch(cx, mouse_down(MouseButton::Left, 59.0, 540.0));
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert_eq!(view.media_controls.position_us, 15_000_000);
+                        });
+
+                        // 3. Speed cycle button: 1x -> 1.25x -> 1.5x -> 2x -> 0.5x -> 1x
+                        for expected in ["1.25×", "1.5×", "2×", "0.5×", "1×"] {
+                            dispatch(cx, mouse_down(MouseButton::Left, speed_center_x, 540.0));
+                            draw(cx);
+                            let _ = handle.update(cx, |view, _, _| {
+                                assert_eq!(
+                                    view.media_controls.speed_label(),
+                                    expected,
+                                    "{scale_label}: speed cycle mismatch"
+                                );
+                            });
+                        }
+
+                        // 4. Mute via 'm' key, speaker icon, and !cmd_mod guard on Alt+M
+                        dispatch(cx, key_down_full("m", Some("m"), alt_mod()));
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert!(!view.media_controls.muted, "{scale_label}: Alt+M must NOT mute");
+                        });
+                        dispatch(cx, key_down("m"));
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert!(view.media_controls.muted, "{scale_label}: m must mute");
+                        });
+                        dispatch(cx, mouse_down(MouseButton::Left, 885.0, 94.0));
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert!(!view.media_controls.muted, "{scale_label}: speaker click must unmute");
+                        });
+
+                        // 5. Volume slider click & drag
+                        dispatch(cx, mouse_down(MouseButton::Left, 755.0 + 54.0, 94.0));
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert!(
+                                (view.media_controls.effective_volume() - 0.5).abs() < 0.03,
+                                "{scale_label}: volume click at 50% got {}",
+                                view.media_controls.effective_volume()
+                            );
+                        });
+                        dispatch(cx, mouse_move(Some(MouseButton::Left), 755.0 + 81.0, 94.0));
+                        dispatch(cx, mouse_up(MouseButton::Left, 755.0 + 81.0, 94.0));
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert!(
+                                (view.media_controls.effective_volume() - 0.75).abs() < 0.03,
+                                "{scale_label}: volume drag to 75% got {}",
+                                view.media_controls.effective_volume()
+                            );
+                        });
+
+                        // 6. Media capsule clicks dismiss Open With popover (while clicks inside
+                        // the occluding popover itself do NOT leak through to the volume capsule)
+                        dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                        draw(cx);
+                        let _ = handle.update(cx, |view, _, _| assert!(view.open_with_open));
+                        // Click inside Open With popover over the top of the volume capsule -> stays open
+                        dispatch(cx, mouse_down(MouseButton::Left, 760.0, 75.0));
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert!(
+                                view.open_with_open,
+                                "{scale_label}: clicking inside Open With popover must not dismiss or leak through"
+                            );
+                        });
+                        // Click transport capsule background (just inside left padding, x=38)
+                        dispatch(cx, mouse_down(MouseButton::Left, 38.0, 540.0));
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert!(
+                                !view.open_with_open,
+                                "{scale_label}: transport capsule click must dismiss Open With"
+                            );
+                        });
+                        draw(cx);
+                        // Re-open and click transport Play/Pause button
+                        dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                        draw(cx);
+                        dispatch(cx, mouse_down(MouseButton::Left, 97.0, 540.0));
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert!(
+                                !view.open_with_open,
+                                "{scale_label}: transport Play/Pause click must dismiss Open With"
+                            );
+                        });
+                        draw(cx);
+                        // Re-open and click transport scrubber track
+                        dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                        draw(cx);
+                        dispatch(
+                            cx,
+                            mouse_down(MouseButton::Left, true_scrub_left + 80.0, 540.0),
+                        );
+                        dispatch(
+                            cx,
+                            mouse_up(MouseButton::Left, true_scrub_left + 80.0, 540.0),
+                        );
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert!(
+                                !view.open_with_open,
+                                "{scale_label}: transport scrubber click must dismiss Open With"
+                            );
+                        });
+                        draw(cx);
+
+                        // 7. Timeline scrubber hit-testing accuracy at 1.0x AND 1.5x HiDPI!
+                        for &(target_frac, label) in &[
+                            (0.02f32, "left-edge"),
+                            (0.25, "25%"),
+                            (0.50, "50%"),
+                            (0.95, "right-edge"),
+                        ] {
+                            let click_x = true_scrub_left + true_scrub_w * target_frac;
+                            dispatch(cx, mouse_down(MouseButton::Left, click_x, 540.0));
+                            dispatch(cx, mouse_up(MouseButton::Left, click_x, 540.0));
+                            let _ = handle.update(cx, |view, _, _| {
+                                let actual_frac = view.media_controls.progress_fraction();
+                                assert!(
+                                    (actual_frac - target_frac).abs() < 0.015,
+                                    "{scale_label} scrubber {label}: clicked x={click_x:.1} (expected bounds left={true_scrub_left:.1}, w={true_scrub_w:.1}; actual view bounds={:?}) -> frac={actual_frac:.4}, expected={target_frac:.4}",
+                                    view.media_scrub_bounds
+                                );
+                            });
+                        }
+                        // Drag scrubber from 20% to 80%
+                        let drag_start = true_scrub_left + true_scrub_w * 0.20;
+                        let drag_end = true_scrub_left + true_scrub_w * 0.80;
+                        dispatch(cx, mouse_down(MouseButton::Left, drag_start, 540.0));
+                        dispatch(cx, mouse_move(Some(MouseButton::Left), drag_end, 540.0));
+                        dispatch(cx, mouse_up(MouseButton::Left, drag_end, 540.0));
+                        let _ = handle.update(cx, |view, _, _| {
+                            let actual_frac = view.media_controls.progress_fraction();
+                            assert!(
+                                (actual_frac - 0.80).abs() < 0.015,
+                                "{scale_label} scrubber drag to 80% got {actual_frac:.4}"
+                            );
+                        });
+
+                        passed_app.set(true);
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                });
+
+                assert!(passed.get(), "media controls test failed at {scale_label}");
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn scrollbar_wheel_page_arrow_and_thumb_drag_on_long_documents() {
+            let dir = make_temp_dir("scrollbar");
+            let long_txt = dir.join("01_long.rs");
+            let long_csv = dir.join("02_long.csv");
+            let long_folder = dir.join("03_many_files");
+            std::fs::create_dir_all(&long_folder).unwrap();
+
+            let mut txt = String::new();
+            for i in 1..=120 {
+                txt.push_str(&format!("pub fn line_{i}() -> usize {{ {i} }}\n"));
+            }
+            std::fs::write(&long_txt, txt).unwrap();
+
+            let mut csv = String::from("Index,Name,Value\n");
+            for i in 1..=90 {
+                csv.push_str(&format!("{i},Item_{i},{}\n", i * 10));
+            }
+            std::fs::write(&long_csv, csv).unwrap();
+
+            for i in 1..=70 {
+                std::fs::write(long_folder.join(format!("file_{i:03}.txt")), "x").unwrap();
+            }
+
+            for (path, label) in [
+                (&long_txt, "long text"),
+                (&long_csv, "long CSV"),
+                (&long_folder, "long folder"),
+            ] {
+                let platform = RenkuPlatform::new_headless_software(2);
+                let passed = Rc::new(Cell::new(false));
+                let passed_app = passed.clone();
+                let init_path = path.clone();
+
+                Application::with_platform(platform).run(move |cx| {
+                    let bounds = Bounds::centered(None, size(px(940.0), px(620.0)), cx);
+                    let open_task = cx.open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(bounds)),
+                            titlebar: None,
+                            ..Default::default()
+                        },
+                        move |window, cx| {
+                            let theme = HaikuTheme::light();
+                            let catalog = Catalog::for_locale("en");
+                            cx.new(|cx| {
+                                QuickLookView::new(init_path, 0, false, catalog, theme, window, cx)
+                            })
+                        },
+                    );
+
+                    cx.spawn(async move |cx| {
+                        let handle = open_task.await.unwrap();
+                        let any_win: gpui::AnyWindowHandle = handle.into();
+                        let draw = |cx: &mut gpui::AsyncApp| {
+                            let _ = cx.update_window(any_win, |_, window, cx| {
+                                let _ = window.draw(cx);
+                            });
+                        };
+                        let dispatch = |cx: &mut gpui::AsyncApp, ev: PlatformInput| {
+                            let _ = cx.update_window(any_win, |_, window, cx| {
+                                window.dispatch_event(ev, cx);
+                            });
+                        };
+
+                        draw(cx);
+                        let _ = handle.update(cx, |view, _, _| {
+                            assert!(view.scrollbar.is_scrollable(), "{label}: must be scrollable");
+                            assert_eq!(view.scrollbar.offset, 0);
+                        });
+
+                        // 1. Wheel scroll down then up
+                        dispatch(cx, scroll_wheel(400.0, 300.0, -72.0));
+                        let off_wheel = handle.update(cx, |view, _, _| view.scrollbar.offset).unwrap();
+                        assert!(off_wheel > 0, "{label}: wheel scroll down must increase offset");
+                        draw(cx);
+
+                        // 2. Click lower scrollbar page track (scrollbar is at right edge x~923)
+                        // Viewport y is [62..580]; lower page track around y=500
+                        dispatch(cx, mouse_down(MouseButton::Left, 923.0, 500.0));
+                        let off_page = handle.update(cx, |view, _, _| view.scrollbar.offset).unwrap();
+                        assert!(
+                            off_page > off_wheel,
+                            "{label}: clicking lower scrollbar track must page down ({off_page} <= {off_wheel})"
+                        );
+                        draw(cx);
+
+                        // 3. Thumb drag: reset to top with Home, then drag thumb downward
+                        dispatch(cx, key_down("home"));
+                        draw(cx);
+                        let _ = handle.update(cx, |view, _, _| assert_eq!(view.scrollbar.offset, 0));
+                        // Thumb starts right below top arrow(s): double_arrows=true -> 2*14=28 below y=62 => y~105
+                        dispatch(cx, mouse_down(MouseButton::Left, 923.0, 105.0));
+                        dispatch(cx, mouse_move(Some(MouseButton::Left), 923.0, 320.0));
+                        dispatch(cx, mouse_up(MouseButton::Left, 923.0, 320.0));
+                        let off_drag = handle.update(cx, |view, _, _| view.scrollbar.offset).unwrap();
+                        assert!(
+                            off_drag > 10,
+                            "{label}: dragging scrollbar thumb must advance offset (got {off_drag})"
+                        );
+
+                        passed_app.set(true);
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                });
+
+                assert!(passed.get(), "scrollbar test failed for {label}");
+            }
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
