@@ -100,14 +100,17 @@ case_tracker_ipc_qlup_qltg_and_bcopy() {
     sleep 0.5
   done
   hey -o "$SIG" get Title of Window 0 2>/dev/null | grep -q "readme.md"
+  sleep 2
   e2e_screenshot quicklook_md_fr
 
-  clipboard -c >/dev/null 2>&1 || true
-  hey "$SIG" let View 0 of Window 0 do COPY >/dev/null 2>&1 || true
-  for _ in $(seq 1 10); do
+  hey "$SIG" set Active of Window 0 to true >/dev/null 2>&1 || true
+  for _ in $(seq 1 8); do
+    clipboard -c >/dev/null 2>&1 || true
+    hey "$SIG" let View 0 of Window 0 do COPY >/dev/null 2>&1 || true
+    sleep 1
     clipboard -p 2>/dev/null | grep -q "RenkuOS QuickLook E2E" && break
-    sleep 0.5
   done
+  echo "Clipboard after B_COPY: $(clipboard -p 2>/dev/null | head -n 1 || true)"
   clipboard -p 2>/dev/null | grep -q "RenkuOS QuickLook E2E"
 
   hey "$SIG" qlup with path="$FIX/data.csv" >/dev/null 2>&1
