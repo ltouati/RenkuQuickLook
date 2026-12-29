@@ -75,6 +75,7 @@ jobs:
           done < <(git ls-files | grep -E '\.(rs|cpp|c|h|sh|py)$')
           grep -q '^#!\[forbid(unsafe_code)\]' src/main.rs
           bash -n scripts/build-hpkg.sh
+          sh -n packaging/renku_quicklook_post_install.sh
           python3 scripts/embed-rdef.py --self-test
           test -f packaging/PackageInfo.in
           test -f packaging/RenkuQuickLook.rdef
@@ -203,6 +204,8 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           PACKAGE_TOOL: /usr/bin/package
+          HAIKU_SYSROOT: /tools/cross-tools-x86_64/sysroot
+          CXX_x86_64_unknown_haiku: /tools/cross-tools-x86_64/bin/x86_64-unknown-haiku-g++
         run: |
           set -euo pipefail
           mkdir -p /boot && ln -sfn /system /boot/system

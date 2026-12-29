@@ -19,6 +19,9 @@ provides {
 requires {
 	haiku
 }
+post-install-scripts {
+	boot/post-install/renku_quicklook_post_install.sh
+}
 urls {
 	"https://github.com/ltouati/RenkuQuickLook"
 }

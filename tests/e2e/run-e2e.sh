@@ -12,6 +12,9 @@ rm -rf "$FIX" && mkdir -p "$FIX/subdir"
 
 case_setup_all_11_fixtures() {
   test -x /boot/system/apps/QuickLook
+  test -x /boot/system/bin/renku-quicklook-register-mime
+  /boot/system/bin/renku-quicklook-register-mime
+  catattr META:PPATH /boot/home/config/settings/mime_db/application/x-vnd.renkuos-quicklook | grep -q "/boot/system/apps/QuickLook"
   /boot/system/apps/QuickLook --help
 
   cat > "$FIX/readme.md" <<'EOF'

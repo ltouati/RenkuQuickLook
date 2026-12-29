@@ -52,12 +52,37 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 
 mkdir -p "$STAGE_DIR/apps"
 mkdir -p "$STAGE_DIR/bin"
+mkdir -p "$STAGE_DIR/boot/post-install"
 mkdir -p "$STAGE_DIR/data/licenses"
 mkdir -p "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-QuickLook"
 mkdir -p "$OUT_DIR"
 
 cp "$BINARY" "$STAGE_DIR/apps/QuickLook"
 chmod 0755 "$STAGE_DIR/apps/QuickLook"
+
+# Cross-compile lightweight Haiku MIME app-hint registration helper so
+# Tracker's Space-bar hook always resolves /boot/system/apps/QuickLook.
+CROSS_CXX="${CXX_x86_64_unknown_haiku:-$HAIKU_BUILD/cross-tools-x86_64/bin/x86_64-unknown-haiku-g++}"
+SYSROOT="${HAIKU_SYSROOT:-$HAIKU_BUILD/cross-tools-x86_64/sysroot}"
+if [[ ! -x "$CROSS_CXX" ]]; then
+  echo "Error: Haiku cross-compiler not found at '$CROSS_CXX' (required for register_mime.cpp)" >&2
+  exit 1
+fi
+INC="$SYSROOT/boot/system/develop/headers"
+LIB_FLAGS=("-L$SYSROOT/boot/system/develop/lib")
+[[ -d "$SYSROOT/boot/system/lib" ]] && LIB_FLAGS+=("-L$SYSROOT/boot/system/lib" "-Wl,-rpath-link,$SYSROOT/boot/system/lib")
+[[ -d "/system/develop/lib" ]] && LIB_FLAGS+=("-L/system/develop/lib")
+[[ -d "/system/lib" ]] && LIB_FLAGS+=("-L/system/lib" "-Wl,-rpath-link,/system/lib")
+"$CROSS_CXX" --sysroot="$SYSROOT" -O2 -Wall -Wextra -Werror -fno-exceptions \
+  -I"$INC" -I"$INC/os" -I"$INC/os/app" -I"$INC/os/storage" -I"$INC/os/support" \
+  "$ROOT_DIR/packaging/register_mime.cpp" \
+  "${LIB_FLAGS[@]}" -lbe -lroot \
+  -o "$STAGE_DIR/bin/renku-quicklook-register-mime"
+chmod 0755 "$STAGE_DIR/bin/renku-quicklook-register-mime"
+
+cp "$ROOT_DIR/packaging/renku_quicklook_post_install.sh" \
+  "$STAGE_DIR/boot/post-install/renku_quicklook_post_install.sh"
+chmod 0755 "$STAGE_DIR/boot/post-install/renku_quicklook_post_install.sh"
 
 if ! command -v python3 >/dev/null 2>&1; then
   echo "Error: python3 is required to embed/verify Haiku ELF resources." >&2
@@ -131,6 +156,8 @@ PKG_PATHS="$("$PACKAGE_TOOL" list -p "$HPKG_PATH")"
 for required in \
   "apps/QuickLook" \
   "bin/renku-quicklook" \
+  "bin/renku-quicklook-register-mime" \
+  "boot/post-install/renku_quicklook_post_install.sh" \
   "data/licenses/MIT" \
   "data/locale/catalogs/application/x-vnd.RenkuOS-QuickLook/en.catkeys"; do
   if ! grep -Fxq "$required" <<<"$PKG_PATHS"; then
