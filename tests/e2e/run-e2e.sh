@@ -38,7 +38,7 @@ EOF
 EOF
   screenshot -s "$FIX/sample.png" >/dev/null 2>&1 || true
   test -s "$FIX/sample.png"
-  printf 'R0lGODlhAgACAPIAAAD/AP///wAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQBCgACACwAAAAAAgACAAIDAhgFADsAACH5BAEKAAIALAAAAAACAAIAAgMCGAUAOw==' \
+  printf 'R0lGODlhBAAEAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQACgAAACwAAAAABAAEAAAICQABCBxIsCCAgAAh+QQBCgABACwAAAAABAAEAIEAAP8AAAAAAAAAAAAICQABCBxIsCCAgAA7' \
     | base64 -d > "$FIX/anim.gif"
   cat > "$FIX/multi.pdf" <<'EOF'
 %PDF-1.4
@@ -75,6 +75,7 @@ case_inspect_all_11_providers() {
   )
   [ -n "$SYS_FONT" ] && INSPECT_ARGS+=("$SYS_FONT")
   OUT="$(/boot/system/apps/QuickLook --inspect "${INSPECT_ARGS[@]}")"
+  echo "$OUT"
   for kind in IMAGE ANIM SVG TABLE PDF TEXT MARKDOWN MEDIA FOLDER METADATA; do
     echo "$OUT" | grep -q "$kind"
   done
