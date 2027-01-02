@@ -55,6 +55,61 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime};
 
+/// Single-source-of-truth HiDPI chrome dimensions for the Quick Look toolbar,
+/// status bar, Open With popover offset, viewport height deduction, and compact
+/// toolbar buttons across 1x (12pt), 1.5x (18pt), and 2x (24pt) font scales.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuickLookChromeMetrics {
+    pub font_scale: f32,
+    pub toolbar_h: f32,
+    pub status_h: f32,
+    pub open_with_top: f32,
+    pub viewport_deduction_h: f32,
+    pub compact_btn_w: f32,
+    pub zoom_btn_w: f32,
+    pub chevron_btn_w: f32,
+    pub open_with_min_w: f32,
+    pub open_with_max_w: f32,
+    pub toolbar_icon_px: f32,
+}
+
+impl QuickLookChromeMetrics {
+    pub fn for_scale(font_scale: f32) -> Self {
+        let scale = if font_scale.is_finite() {
+            font_scale.max(1.0)
+        } else {
+            1.0
+        };
+        let toolbar_h = (52.0 * scale).round();
+        let status_h = (30.0 * scale).round();
+        let open_with_top = (48.0 * scale).round();
+        let viewport_deduction_h = toolbar_h + status_h + 14.0;
+        let compact_btn_w = (28.0 * scale).round();
+        let zoom_btn_w = (50.0 * scale).round();
+        let chevron_btn_w = (26.0 * scale).round();
+        let open_with_min_w = (210.0 * scale).round();
+        let open_with_max_w = (280.0 * scale).round();
+        let toolbar_icon_px = (24.0 * scale).round();
+        Self {
+            font_scale: scale,
+            toolbar_h,
+            status_h,
+            open_with_top,
+            viewport_deduction_h,
+            compact_btn_w,
+            zoom_btn_w,
+            chevron_btn_w,
+            open_with_min_w,
+            open_with_max_w,
+            toolbar_icon_px,
+        }
+    }
+
+    pub fn from_theme(theme: &HaikuTheme) -> Self {
+        Self::for_scale(theme_font_scale(theme))
+    }
+}
+
 /// Maximum GPU-resident `RenderImage` handles retained across page/file switches.
 /// Kept <= 3 so it fits cleanly inside `RenkuAtlas`'s 4 polychrome pages with
 /// 1 spare page for flicker-free transitions.
@@ -1228,7 +1283,7 @@ impl QuickLookView {
             .current_path()
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Quick Look".to_string())
+            .unwrap_or_else(|| self.catalog.tr("Quick Look").to_string())
     }
 
     fn sync_window_title(&mut self, window: &mut Window) {
@@ -1662,6 +1717,7 @@ impl QuickLookView {
 
     fn render_open_with_menu(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let m = self.theme.metrics();
+        let chrome = QuickLookChromeMetrics::from_theme(&self.theme);
         let is_dark = self.theme.is_dark();
         let menu_bg = if is_dark {
             tint_color(self.theme.panel_bg, 0.90)
@@ -1674,8 +1730,8 @@ impl QuickLookView {
         let sel_fg = self.theme.list_selected_text;
 
         let mut menu = div()
-            .min_w(px(210.0))
-            .max_w(px(280.0))
+            .min_w(px(chrome.open_with_min_w))
+            .max_w(px(chrome.open_with_max_w))
             .bg(rgb(menu_bg))
             .border_1()
             .border_color(rgb(border_col))
@@ -1750,7 +1806,10 @@ impl QuickLookView {
                 );
             }
         }
-        let mut anchor = div().absolute().top(px(48.0)).right(px(12.0));
+        let mut anchor = div()
+            .absolute()
+            .top(px(chrome.open_with_top))
+            .right(px(12.0));
         if self.animate_ui {
             anchor = anchor.child(menu.with_appear_transition(
                 "ql-open-with-pop",
@@ -1972,11 +2031,12 @@ impl QuickLookView {
                 let stage_w = (vp_w - 20.0).max(280.0);
                 let stage_h = (vp_h - 14.0).max(160.0);
                 let font_scale = theme_font_scale(&self.theme);
-                self.media_volume_bounds = volume_track_bounds(stage_left, stage_w);
+                self.media_volume_bounds = volume_track_bounds(stage_left, stage_w, font_scale);
                 self.media_scrub_bounds = timeline_track_bounds(stage_left, stage_w, font_scale);
                 let scrub_w = self.media_scrub_bounds.1;
 
                 let volume_capsule = render_volume_capsule(
+                    &self.theme,
                     &self.media_controls,
                     cx.listener(|this, _ev: &MouseDownEvent, _win, cx| {
                         cx.stop_propagation();
@@ -2063,7 +2123,10 @@ impl QuickLookView {
                             let ch = match s.info.audio_channels {
                                 1 => self.catalog.tr("Mono").to_string(),
                                 2 => self.catalog.tr("Stereo").to_string(),
-                                n if n > 2 => format!("{n} ch"),
+                                n if n > 2 => {
+                                    let count = n.to_string();
+                                    self.catalog.tr_fmt("{n} ch", &[("{n}", count.as_str())])
+                                }
                                 _ => String::new(),
                             };
                             let khz = if s.info.audio_sample_rate > 0 {
@@ -2275,12 +2338,15 @@ impl Render for QuickLookView {
         }
 
         let m = self.theme.metrics();
+        let chrome = QuickLookChromeMetrics::from_theme(&self.theme);
         let vp_size = window.viewport_size();
         let vp_w = f32::from(vp_size.width).max(320.0);
-        let vp_h = (f32::from(vp_size.height) - 96.0).max(160.0);
+        let vp_h = (f32::from(vp_size.height) - chrome.viewport_deduction_h).max(160.0);
 
         let cur_path = self.siblings.current_path().to_path_buf();
-        let toolbar_icon = self.icons.get_or_load(&cur_path, 24);
+        let toolbar_icon = self
+            .icons
+            .get_or_load(&cur_path, chrome.toolbar_icon_px as u32);
         let loading_same_pdf_pages = self.loading.as_ref().and_then(|l| {
             let doc = self.document.as_deref()?;
             if doc.path != l.path {
@@ -2388,7 +2454,7 @@ impl Render for QuickLookView {
                     .gap(px(2.0))
                     .child(render_compact_tool_button(
                         &self.theme,
-                        28.0,
+                        chrome.compact_btn_w,
                         div().child("<"),
                         cx.listener(|this, _ev, _win, cx| {
                             cx.stop_propagation();
@@ -2399,7 +2465,7 @@ impl Render for QuickLookView {
                     ))
                     .child(render_compact_tool_button(
                         &self.theme,
-                        28.0,
+                        chrome.compact_btn_w,
                         div().child(">"),
                         cx.listener(|this, _ev, _win, cx| {
                             cx.stop_propagation();
@@ -2419,7 +2485,7 @@ impl Render for QuickLookView {
                     .gap(px(2.0))
                     .child(render_compact_tool_button(
                         &self.theme,
-                        28.0,
+                        chrome.compact_btn_w,
                         div().child("-"),
                         cx.listener(|this, _ev, _win, cx| {
                             cx.stop_propagation();
@@ -2430,7 +2496,7 @@ impl Render for QuickLookView {
                     ))
                     .child(render_compact_tool_button(
                         &self.theme,
-                        50.0,
+                        chrome.zoom_btn_w,
                         div().child(format!("{}%", self.pan_zoom.zoom_percent)),
                         cx.listener(|this, _ev, _win, cx| {
                             cx.stop_propagation();
@@ -2441,7 +2507,7 @@ impl Render for QuickLookView {
                     ))
                     .child(render_compact_tool_button(
                         &self.theme,
-                        28.0,
+                        chrome.compact_btn_w,
                         div().child("+"),
                         cx.listener(|this, _ev, _win, cx| {
                             cx.stop_propagation();
@@ -2456,7 +2522,7 @@ impl Render for QuickLookView {
             right_controls = right_controls.child(
                 div()
                     .w(px(1.0))
-                    .h(px(18.0))
+                    .h(px((18.0 * chrome.font_scale).round()))
                     .mx(px(1.0))
                     .bg(rgb(tint_color(self.theme.panel_bg, B_DARKEN_2_TINT))),
             );
@@ -2506,7 +2572,7 @@ impl Render for QuickLookView {
                     ))
                     .child(render_compact_tool_button(
                         &self.theme,
-                        26.0,
+                        chrome.chevron_btn_w,
                         render_down_chevron(self.theme.control_text),
                         cx.listener(|this, _ev, _win, cx| {
                             cx.stop_propagation();
@@ -2564,7 +2630,7 @@ impl Render for QuickLookView {
             .child(
                 div()
                     .w_full()
-                    .h(px(52.0))
+                    .h(px(chrome.toolbar_h))
                     .flex_shrink_0()
                     .px(px(12.0))
                     .bg(rgb(self.theme.panel_bg))
@@ -2583,7 +2649,7 @@ impl Render for QuickLookView {
                             .overflow_hidden()
                             .child(render_icon_slot(
                                 toolbar_icon,
-                                24.0,
+                                chrome.toolbar_icon_px,
                                 self.theme.control_highlight,
                                 "QL",
                             ))
@@ -2606,7 +2672,7 @@ impl Render for QuickLookView {
             .child(
                 div()
                     .w_full()
-                    .h(px(30.0))
+                    .h(px(chrome.status_h))
                     .flex_shrink_0()
                     .px(px(10.0))
                     .bg(rgb(self.theme.panel_bg))
@@ -2642,7 +2708,10 @@ impl Render for QuickLookView {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(5.0))
-                                    .child(renku_keycap(&self.theme, "Left/Right"))
+                                    .child(renku_keycap(
+                                        &self.theme,
+                                        self.catalog.tr("Left/Right"),
+                                    ))
                                     .child(
                                         div()
                                             .text_size(px(m.sub_font))
@@ -2658,7 +2727,7 @@ impl Render for QuickLookView {
                                     .flex_row()
                                     .items_center()
                                     .gap(px(5.0))
-                                    .child(renku_keycap(&self.theme, "Up/Down"))
+                                    .child(renku_keycap(&self.theme, self.catalog.tr("Up/Down")))
                                     .child(
                                         div()
                                             .text_size(px(m.sub_font))
@@ -2676,7 +2745,7 @@ impl Render for QuickLookView {
                                         MouseButton::Left,
                                         cx.listener(|this, _ev, _win, cx| this.quit_cleanly(cx)),
                                     )
-                                    .child(renku_keycap(&self.theme, "Space"))
+                                    .child(renku_keycap(&self.theme, self.catalog.tr("Space")))
                                     .child(
                                         div()
                                             .text_size(px(m.sub_font))
@@ -2771,6 +2840,37 @@ mod tests {
         let k1_zoomed = make_key("/a.pdf", 100, 0, 1950);
         assert_eq!(cache.get(&k1_modified), None);
         assert_eq!(cache.get(&k1_zoomed), None);
+    }
+
+    #[test]
+    fn chrome_metrics_scale_cleanly_for_1x_18pt_and_2x_hidpi() {
+        let m1 = QuickLookChromeMetrics::for_scale(1.0);
+        assert_eq!(m1.toolbar_h, 52.0);
+        assert_eq!(m1.status_h, 30.0);
+        assert_eq!(m1.open_with_top, 48.0);
+        assert_eq!(m1.viewport_deduction_h, 96.0);
+        assert_eq!(m1.zoom_btn_w, 50.0);
+        assert_eq!(m1.compact_btn_w, 28.0);
+
+        let m15 = QuickLookChromeMetrics::for_scale(1.5);
+        assert_eq!(m15.toolbar_h, 78.0);
+        assert_eq!(m15.status_h, 45.0);
+        assert_eq!(m15.open_with_top, 72.0);
+        assert_eq!(m15.viewport_deduction_h, 137.0);
+        assert_eq!(m15.zoom_btn_w, 75.0);
+        assert_eq!(m15.compact_btn_w, 42.0);
+
+        let m2 = QuickLookChromeMetrics::for_scale(2.0);
+        assert_eq!(m2.toolbar_h, 104.0);
+        assert_eq!(m2.status_h, 60.0);
+        assert_eq!(m2.open_with_top, 96.0);
+        assert_eq!(m2.viewport_deduction_h, 178.0);
+        assert_eq!(m2.zoom_btn_w, 100.0);
+        assert_eq!(m2.compact_btn_w, 56.0);
+
+        // Non-finite and sub-1.0 scales clamp safely to 1.0x.
+        assert_eq!(QuickLookChromeMetrics::for_scale(f32::NAN), m1);
+        assert_eq!(QuickLookChromeMetrics::for_scale(0.5), m1);
     }
 
     #[test]
@@ -3411,31 +3511,42 @@ startxref\n\
                         });
                         draw(cx);
 
-                        // Exact geometry of Audio stage in 940x620 window:
-                        // Top toolbar = 52px + separator 2px + vp py(6) + bevel(1) + border(1) = 62px
-                        // Bottom status = 30px + separator 2px + vp py(6) + bevel(1) + border(1) = 40px
-                        // Stage top = 62, bottom = 580; stage_left = 10, stage_w = 920
-                        // Volume capsule: top = 62 + 14 = 76, h = 36 -> center y = 94
-                        //   right edge = 930 - 16 = 914; pill_left = 914 - 176 = 738
-                        //   volume track: x = 738 + 1 + 16 = 755, w = 108 -> [755..863]
-                        //   speaker icon: x = 863 + 10 = 873, w = 24 -> center x = 885
-                        // Transport capsule: bottom = 580 - 16 = 564, h = 48 -> y = [516..564], center y = 540
-                        //   pill_left = 10 + 20 = 30, pill_w = 920 - 40 = 880
-                        //   inner_left = 30 + 1 + 14 = 45
-                        //   -15s: [45..73], center 59
-                        //   Play/Pause: [83..111], center 97
-                        //   +15s: [121..149], center 135
+                        // Exact geometry of Audio stage in 940x620 window scaled by font_scale:
+                        // Top chrome = toolbar_h + separator(2) + vp py(6) + bevel(1) + border(1)
+                        // Bottom chrome = status_h + separator(2) + vp py(6) + bevel(1) + border(1)
                         let font_scale = (plain_font_size / 12.0).max(1.0);
-                        let time_w = (46.0 * font_scale).round();
-                        let speed_w = (36.0 * font_scale).round();
-                        let left_cluster_w = 3.0 * 28.0 + 4.0 * 10.0 + time_w;
-                        let right_cluster_w = 2.0 * 10.0 + time_w + speed_w;
-                        let true_scrub_left = 30.0 + 15.0 + left_cluster_w;
-                        let true_scrub_w = 880.0 - 30.0 - left_cluster_w - right_cluster_w;
-                        let speed_center_x = 30.0 + 880.0 - 15.0 - speed_w * 0.5;
+                        let chrome = QuickLookChromeMetrics::for_scale(font_scale);
+                        let vm = crate::media_ui::volume_capsule_metrics(font_scale);
+                        let tm = crate::media_ui::transport_layout_metrics(font_scale);
+                        let stage_top = chrome.toolbar_h + 10.0;
+                        let stage_bottom = 620.0 - (chrome.status_h + 10.0);
+                        let stage_left = 10.0f32;
+                        let stage_w = 920.0f32;
+                        let toolbar_cy = chrome.toolbar_h * 0.5;
+                        let chevron_cx = 940.0 - 12.0 - chrome.chevron_btn_w * 0.5;
+                        let vol_cy = stage_top + 14.0 + vm.capsule_h * 0.5;
+                        let (vol_track_left, vol_track_w) =
+                            volume_track_bounds(stage_left, stage_w, font_scale);
+                        let speaker_cx = vol_track_left + vol_track_w + vm.gap + vm.speaker_btn_size * 0.5;
+                        let trans_cy = stage_bottom - 16.0 - tm.transport_h * 0.5;
+                        let pill_left = stage_left + crate::media_ui::TRANSPORT_SIDE_MARGIN;
+                        let pill_w = stage_w - crate::media_ui::TRANSPORT_SIDE_MARGIN * 2.0;
+                        let inner_left =
+                            pill_left + crate::media_ui::TRANSPORT_BORDER + crate::media_ui::TRANSPORT_PAD_X;
+                        let skip_back_cx = inner_left + tm.btn_w * 0.5;
+                        let play_cx =
+                            inner_left + tm.btn_w + crate::media_ui::TRANSPORT_GAP + tm.btn_w * 0.5;
+                        let skip_fwd_cx = inner_left
+                            + 2.0 * (tm.btn_w + crate::media_ui::TRANSPORT_GAP)
+                            + tm.btn_w * 0.5;
+                        let (true_scrub_left, true_scrub_w) =
+                            timeline_track_bounds(stage_left, stage_w, font_scale);
+                        let speed_center_x = pill_left + pill_w
+                            - (crate::media_ui::TRANSPORT_BORDER + crate::media_ui::TRANSPORT_PAD_X)
+                            - tm.speed_w * 0.5;
 
                         // 1. Click Play/Pause button
-                        dispatch(cx, mouse_down(MouseButton::Left, 97.0, 540.0));
+                        dispatch(cx, mouse_down(MouseButton::Left, play_cx, trans_cy));
                         let _ = handle.update(cx, |view, _, _| {
                             assert!(view.media_controls.playing, "{scale_label}: Play click must start playback");
                         });
@@ -3465,22 +3576,22 @@ startxref\n\
                         });
 
                         // 2. Click +15s and -15s buttons
-                        dispatch(cx, mouse_down(MouseButton::Left, 135.0, 540.0));
+                        dispatch(cx, mouse_down(MouseButton::Left, skip_fwd_cx, trans_cy));
                         let _ = handle.update(cx, |view, _, _| {
                             assert_eq!(view.media_controls.position_us, 15_000_000);
                         });
-                        dispatch(cx, mouse_down(MouseButton::Left, 135.0, 540.0));
+                        dispatch(cx, mouse_down(MouseButton::Left, skip_fwd_cx, trans_cy));
                         let _ = handle.update(cx, |view, _, _| {
                             assert_eq!(view.media_controls.position_us, 30_000_000);
                         });
-                        dispatch(cx, mouse_down(MouseButton::Left, 59.0, 540.0));
+                        dispatch(cx, mouse_down(MouseButton::Left, skip_back_cx, trans_cy));
                         let _ = handle.update(cx, |view, _, _| {
                             assert_eq!(view.media_controls.position_us, 15_000_000);
                         });
 
                         // 3. Speed cycle button: 1x -> 1.25x -> 1.5x -> 2x -> 0.5x -> 1x
                         for expected in ["1.25×", "1.5×", "2×", "0.5×", "1×"] {
-                            dispatch(cx, mouse_down(MouseButton::Left, speed_center_x, 540.0));
+                            dispatch(cx, mouse_down(MouseButton::Left, speed_center_x, trans_cy));
                             draw(cx);
                             let _ = handle.update(cx, |view, _, _| {
                                 assert_eq!(
@@ -3500,13 +3611,16 @@ startxref\n\
                         let _ = handle.update(cx, |view, _, _| {
                             assert!(view.media_controls.muted, "{scale_label}: m must mute");
                         });
-                        dispatch(cx, mouse_down(MouseButton::Left, 885.0, 94.0));
+                        dispatch(cx, mouse_down(MouseButton::Left, speaker_cx, vol_cy));
                         let _ = handle.update(cx, |view, _, _| {
                             assert!(!view.media_controls.muted, "{scale_label}: speaker click must unmute");
                         });
 
                         // 5. Volume slider click & drag
-                        dispatch(cx, mouse_down(MouseButton::Left, 755.0 + 54.0, 94.0));
+                        dispatch(
+                            cx,
+                            mouse_down(MouseButton::Left, vol_track_left + vol_track_w * 0.5, vol_cy),
+                        );
                         let _ = handle.update(cx, |view, _, _| {
                             assert!(
                                 (view.media_controls.effective_volume() - 0.5).abs() < 0.03,
@@ -3514,8 +3628,18 @@ startxref\n\
                                 view.media_controls.effective_volume()
                             );
                         });
-                        dispatch(cx, mouse_move(Some(MouseButton::Left), 755.0 + 81.0, 94.0));
-                        dispatch(cx, mouse_up(MouseButton::Left, 755.0 + 81.0, 94.0));
+                        dispatch(
+                            cx,
+                            mouse_move(
+                                Some(MouseButton::Left),
+                                vol_track_left + vol_track_w * 0.75,
+                                vol_cy,
+                            ),
+                        );
+                        dispatch(
+                            cx,
+                            mouse_up(MouseButton::Left, vol_track_left + vol_track_w * 0.75, vol_cy),
+                        );
                         let _ = handle.update(cx, |view, _, _| {
                             assert!(
                                 (view.media_controls.effective_volume() - 0.75).abs() < 0.03,
@@ -3526,11 +3650,14 @@ startxref\n\
 
                         // 6. Media capsule clicks dismiss Open With popover (while clicks inside
                         // the occluding popover itself do NOT leak through to the volume capsule)
-                        dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                        dispatch(cx, mouse_down(MouseButton::Left, chevron_cx, toolbar_cy));
                         draw(cx);
                         let _ = handle.update(cx, |view, _, _| assert!(view.open_with_open));
                         // Click inside Open With popover over the top of the volume capsule -> stays open
-                        dispatch(cx, mouse_down(MouseButton::Left, 760.0, 75.0));
+                        dispatch(
+                            cx,
+                            mouse_down(MouseButton::Left, 820.0, chrome.open_with_top + 25.0),
+                        );
                         let _ = handle.update(cx, |view, _, _| {
                             assert!(
                                 view.open_with_open,
@@ -3538,7 +3665,7 @@ startxref\n\
                             );
                         });
                         // Click transport capsule background (just inside left padding, x=38)
-                        dispatch(cx, mouse_down(MouseButton::Left, 38.0, 540.0));
+                        dispatch(cx, mouse_down(MouseButton::Left, 38.0, trans_cy));
                         let _ = handle.update(cx, |view, _, _| {
                             assert!(
                                 !view.open_with_open,
@@ -3547,9 +3674,9 @@ startxref\n\
                         });
                         draw(cx);
                         // Re-open and click transport Play/Pause button
-                        dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                        dispatch(cx, mouse_down(MouseButton::Left, chevron_cx, toolbar_cy));
                         draw(cx);
-                        dispatch(cx, mouse_down(MouseButton::Left, 97.0, 540.0));
+                        dispatch(cx, mouse_down(MouseButton::Left, play_cx, trans_cy));
                         let _ = handle.update(cx, |view, _, _| {
                             assert!(
                                 !view.open_with_open,
@@ -3558,15 +3685,15 @@ startxref\n\
                         });
                         draw(cx);
                         // Re-open and click transport scrubber track
-                        dispatch(cx, mouse_down(MouseButton::Left, 915.0, 26.0));
+                        dispatch(cx, mouse_down(MouseButton::Left, chevron_cx, toolbar_cy));
                         draw(cx);
                         dispatch(
                             cx,
-                            mouse_down(MouseButton::Left, true_scrub_left + 80.0, 540.0),
+                            mouse_down(MouseButton::Left, true_scrub_left + 80.0, trans_cy),
                         );
                         dispatch(
                             cx,
-                            mouse_up(MouseButton::Left, true_scrub_left + 80.0, 540.0),
+                            mouse_up(MouseButton::Left, true_scrub_left + 80.0, trans_cy),
                         );
                         let _ = handle.update(cx, |view, _, _| {
                             assert!(
@@ -3576,7 +3703,7 @@ startxref\n\
                         });
                         draw(cx);
 
-                        // 7. Timeline scrubber hit-testing accuracy at 1.0x AND 1.5x HiDPI!
+                        // 7. Timeline scrubber hit-testing accuracy at 1.0x, 1.5x, AND 2.0x HiDPI!
                         for &(target_frac, label) in &[
                             (0.02f32, "left-edge"),
                             (0.25, "25%"),
@@ -3584,8 +3711,8 @@ startxref\n\
                             (0.95, "right-edge"),
                         ] {
                             let click_x = true_scrub_left + true_scrub_w * target_frac;
-                            dispatch(cx, mouse_down(MouseButton::Left, click_x, 540.0));
-                            dispatch(cx, mouse_up(MouseButton::Left, click_x, 540.0));
+                            dispatch(cx, mouse_down(MouseButton::Left, click_x, trans_cy));
+                            dispatch(cx, mouse_up(MouseButton::Left, click_x, trans_cy));
                             let _ = handle.update(cx, |view, _, _| {
                                 let actual_frac = view.media_controls.progress_fraction();
                                 assert!(
@@ -3598,9 +3725,9 @@ startxref\n\
                         // Drag scrubber from 20% to 80%
                         let drag_start = true_scrub_left + true_scrub_w * 0.20;
                         let drag_end = true_scrub_left + true_scrub_w * 0.80;
-                        dispatch(cx, mouse_down(MouseButton::Left, drag_start, 540.0));
-                        dispatch(cx, mouse_move(Some(MouseButton::Left), drag_end, 540.0));
-                        dispatch(cx, mouse_up(MouseButton::Left, drag_end, 540.0));
+                        dispatch(cx, mouse_down(MouseButton::Left, drag_start, trans_cy));
+                        dispatch(cx, mouse_move(Some(MouseButton::Left), drag_end, trans_cy));
+                        dispatch(cx, mouse_up(MouseButton::Left, drag_end, trans_cy));
                         let _ = handle.update(cx, |view, _, _| {
                             let actual_frac = view.media_controls.progress_fraction();
                             assert!(
@@ -3732,6 +3859,79 @@ startxref\n\
             }
 
             let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn markdown_vector_task_lists_and_localized_hidpi_chrome_render_cleanly() {
+            use renku_quicklook::markdown::{ListMarker, MarkdownBlock};
+
+            let dir = make_temp_dir("md_tasklist_hidpi");
+            let md_path = dir.join("checklist.md");
+            std::fs::write(
+                &md_path,
+                "# Checklist\n\n- [x] Ship vector checkboxes\n- [ ] Verify 18pt French UI\n- Plain bullet\n1. Ordered step\n",
+            )
+            .unwrap();
+
+            let platform = RenkuPlatform::new_headless_software(2);
+            let passed = Rc::new(Cell::new(false));
+            let passed_app = passed.clone();
+            let init_path = md_path.clone();
+
+            Application::with_platform(platform).run(move |cx| {
+                let bounds = Bounds::centered(None, size(px(1410.0), px(930.0)), cx);
+                let open_task = cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: None,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let mut theme = HaikuTheme::dark();
+                        theme.plain_font_size = 18.0;
+                        let catalog = Catalog::for_locale("fr_FR.UTF-8");
+                        cx.new(|cx| {
+                            QuickLookView::new(init_path, 0, false, catalog, theme, window, cx)
+                        })
+                    },
+                );
+
+                cx.spawn(async move |cx| {
+                    let handle = open_task.await.unwrap();
+                    let any_win: gpui::AnyWindowHandle = handle.into();
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+
+                    let _ = handle.update(cx, |view, _, _| {
+                        view.theme.plain_font_size = 18.0;
+                        assert_eq!(view.catalog.lang(), "fr");
+                        let doc = view.document.as_deref().expect("markdown doc loaded");
+                        let PreviewBody::Markdown { blocks, .. } = &doc.body else {
+                            panic!("expected Markdown preview body");
+                        };
+                        assert!(blocks.iter().any(|b| matches!(
+                            b,
+                            MarkdownBlock::ListItem { marker: ListMarker::Task { checked: true }, .. }
+                        )));
+                        assert!(blocks.iter().any(|b| matches!(
+                            b,
+                            MarkdownBlock::ListItem { marker: ListMarker::Task { checked: false }, .. }
+                        )));
+                    });
+
+                    let _ = cx.update_window(any_win, |_, window, cx| {
+                        let _ = window.draw(cx);
+                    });
+
+                    passed_app.set(true);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(passed.get(), "markdown tasklist HiDPI headless test did not finish");
         }
     }
 }

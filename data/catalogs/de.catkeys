@@ -72,3 +72,8 @@ Title	QuickLook	Metadata label for media title	Titel
 Year	QuickLook	Metadata label for release year	Jahr
 Package	QuickLook	Metadata label for system package	Paket
 Package File	QuickLook	Metadata label for system package file	Paketdatei
+Quick Look	QuickLook	Fallback window title when no filename is available	Übersicht
+Left/Right	QuickLook	Status bar keycap for Left/Right arrow keys	Links/Rechts
+Up/Down	QuickLook	Status bar keycap for Up/Down arrow keys	Auf/Ab
+Space	QuickLook	Status bar keycap for Space bar	Leertaste
+{n} ch	QuickLook	Multi-channel audio suffix with {n} channel count	{n} Kan.

@@ -33,6 +33,13 @@ pub struct InlineRun {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListMarker {
+    Bullet,
+    Ordered(u64),
+    Task { checked: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkdownBlock {
     Heading {
         level: u8,
@@ -47,7 +54,7 @@ pub enum MarkdownBlock {
     },
     ListItem {
         depth: u8,
-        marker: String,
+        marker: ListMarker,
         runs: Vec<InlineRun>,
     },
     BlockQuote {
@@ -141,7 +148,7 @@ pub fn parse_markdown(input: &str, is_dark: bool, max_blocks: usize) -> Vec<Mark
     let mut in_blockquote = 0usize;
     let mut list_stack: Vec<Option<u64>> = Vec::new();
     let mut in_list_item = false;
-    let mut list_item_marker = String::new();
+    let mut list_item_marker = ListMarker::Bullet;
     let mut list_item_depth = 0u8;
 
     let mut in_code_block = false;
@@ -186,7 +193,7 @@ pub fn parse_markdown(input: &str, is_dark: bool, max_blocks: usize) -> Vec<Mark
                             &mut blocks,
                             MarkdownBlock::ListItem {
                                 depth: list_item_depth,
-                                marker: std::mem::take(&mut list_item_marker),
+                                marker: std::mem::replace(&mut list_item_marker, ListMarker::Bullet),
                                 runs: std::mem::take(&mut current_runs),
                             },
                         );
@@ -199,11 +206,11 @@ pub fn parse_markdown(input: &str, is_dark: bool, max_blocks: usize) -> Vec<Mark
                     list_item_depth = list_stack.len().saturating_sub(1) as u8;
                     list_item_marker = match list_stack.last_mut() {
                         Some(Some(num)) => {
-                            let label = format!("{num}.");
+                            let current = *num;
                             *num = num.saturating_add(1);
-                            label
+                            ListMarker::Ordered(current)
                         }
-                        _ => "•".to_string(),
+                        _ => ListMarker::Bullet,
                     };
                 }
                 Tag::CodeBlock(kind) => {
@@ -289,7 +296,7 @@ pub fn parse_markdown(input: &str, is_dark: bool, max_blocks: usize) -> Vec<Mark
                             &mut blocks,
                             MarkdownBlock::ListItem {
                                 depth: list_item_depth,
-                                marker: std::mem::take(&mut list_item_marker),
+                                marker: std::mem::replace(&mut list_item_marker, ListMarker::Bullet),
                                 runs: std::mem::take(&mut current_runs),
                             },
                         );
@@ -373,7 +380,7 @@ pub fn parse_markdown(input: &str, is_dark: bool, max_blocks: usize) -> Vec<Mark
                 }
             }
             Event::TaskListMarker(checked) => {
-                list_item_marker = if checked { "☑" } else { "☐" }.to_string();
+                list_item_marker = ListMarker::Task { checked };
             }
             Event::Rule => {
                 push_block(&mut blocks, MarkdownBlock::ThematicBreak);
@@ -446,13 +453,34 @@ mod tests {
 ---
 ";
         let blocks = parse_markdown(md, false, 200);
-        assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::ListItem { marker, .. } if marker == "•")));
-        assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::ListItem { marker, .. } if marker == "☑")));
-        assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::ListItem { marker, .. } if marker == "☐")));
-        assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::ListItem { marker, .. } if marker == "1.")));
+        assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::ListItem { marker: ListMarker::Bullet, .. })));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MarkdownBlock::ListItem { marker: ListMarker::Task { checked: true }, runs, .. }
+                if runs.iter().any(|r| r.text.contains("Done task"))
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MarkdownBlock::ListItem { marker: ListMarker::Task { checked: false }, runs, .. }
+                if runs.iter().any(|r| r.text.contains("Open task"))
+        )));
+        assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::ListItem { marker: ListMarker::Ordered(1), .. })));
         assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::BlockQuote { runs } if runs.iter().any(|r| r.text.contains("Quoted wisdom")))));
         assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::Table { headers, rows } if headers == &["Crate", "Pure Rust"] && rows.len() == 2)));
         assert!(blocks.iter().any(|b| matches!(b, MarkdownBlock::ThematicBreak)));
+
+        // Ensure no Unicode ballot-box tofu glyphs (☐ / ☑ / ☒) are ever emitted in AST runs.
+        for block in &blocks {
+            if let MarkdownBlock::ListItem { runs, .. } = block {
+                for run in runs {
+                    assert!(
+                        !run.text.chars().any(|c| matches!(c, '\u{2610}' | '\u{2611}' | '\u{2612}')),
+                        "task list run unexpectedly contained Unicode ballot-box glyph: {:?}",
+                        run.text
+                    );
+                }
+            }
+        }
     }
 
     #[test]

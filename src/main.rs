@@ -21,6 +21,23 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 
+/// Computes the initial Quick Look window `(width, height)` scaled by the live
+/// system `font_scale` (`1.0..=2.0`) and clamped to the primary display bounds
+/// so the window never overflows smaller screens or 18pt–2x HiDPI sessions.
+pub fn default_window_size(display_size: Option<(f32, f32)>, font_scale: f32) -> (f32, f32) {
+    let scale = if font_scale.is_finite() {
+        font_scale.clamp(1.0, 2.0)
+    } else {
+        1.0
+    };
+    let desired_w = (940.0 * scale).round();
+    let desired_h = (620.0 * scale).round();
+    let (max_w, max_h) = display_size
+        .map(|(w, h)| ((w - 48.0).max(520.0), (h - 96.0).max(400.0)))
+        .unwrap_or((940.0, 620.0));
+    (desired_w.min(max_w), desired_h.min(max_h))
+}
+
 fn print_help() {
     println!("RenkuQuickLook — Space-bar file previewer for RenkuOS");
     println!();
@@ -238,10 +255,6 @@ fn main() -> ExitCode {
         .into_iter()
         .last()
         .unwrap_or_else(|| PathBuf::from("/boot/home"));
-    let initial_title = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Quick Look".to_string());
 
     let _headless_app = if headless_frames.is_some() {
         renku_window::App::init(APP_SIGNATURE).ok()
@@ -261,15 +274,22 @@ fn main() -> ExitCode {
         }
     };
 
-    let catalog = match locale_override {
-        Some(loc) => Catalog::for_locale(&loc),
-        None => Catalog::from_environment(),
-    };
+    let catalog = Catalog::load(locale_override.as_deref());
+    let initial_title = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| catalog.tr("Quick Look").to_string());
     let theme = HaikuTheme::from_system();
 
     let auto_play_media = headless_frames.is_none();
     Application::with_platform(platform).run(move |cx| {
-        let bounds = Bounds::centered(None, size(px(940.0), px(620.0)), cx);
+        let font_scale = media_ui::theme_font_scale(&theme);
+        let display_size = cx.primary_display().map(|d| {
+            let sz = d.bounds().size;
+            (f32::from(sz.width), f32::from(sz.height))
+        });
+        let (win_w, win_h) = default_window_size(display_size, font_scale);
+        let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -297,4 +317,40 @@ fn main() -> ExitCode {
     });
     renku_quicklook::media::shutdown_all_media();
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_window_size;
+
+    #[test]
+    fn default_window_size_scales_for_hidpi_and_clamps_to_primary_display() {
+        // 1920x1080 at 1x keeps classic 940x620 size.
+        assert_eq!(default_window_size(Some((1920.0, 1080.0)), 1.0), (940.0, 620.0));
+        // 2880x1800 Retina MacBookPro at 1.5x (18pt) and 2.0x (24pt) scales cleanly.
+        assert_eq!(
+            default_window_size(Some((2880.0, 1800.0)), 1.5),
+            (1410.0, 930.0)
+        );
+        assert_eq!(
+            default_window_size(Some((2880.0, 1800.0)), 2.0),
+            (1880.0, 1240.0)
+        );
+        // 1024x768 screen at 1.5x clamps inside display margins without overflowing.
+        assert_eq!(
+            default_window_size(Some((1024.0, 768.0)), 1.5),
+            (976.0, 672.0)
+        );
+        // 800x600 screen clamps cleanly even at 1.0x.
+        assert_eq!(
+            default_window_size(Some((800.0, 600.0)), 1.0),
+            (752.0, 504.0)
+        );
+        // Missing display or NaN font scale falls back safely.
+        assert_eq!(default_window_size(None, 1.5), (940.0, 620.0));
+        assert_eq!(
+            default_window_size(Some((1920.0, 1080.0)), f32::NAN),
+            (940.0, 620.0)
+        );
+    }
 }

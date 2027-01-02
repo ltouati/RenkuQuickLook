@@ -7,7 +7,7 @@
 use crate::bridge::DecodedImage;
 use crate::i18n::Catalog;
 use crate::loader::indeterminate_bar_offset;
-use crate::markdown::{InlineRun, InlineStyle, MarkdownBlock};
+use crate::markdown::{InlineRun, InlineStyle, ListMarker, MarkdownBlock};
 use crate::media::{MediaKind, format_short_duration};
 use crate::providers::{PreviewBody, PreviewDocument};
 use crate::syntax::HighlightSpan;
@@ -17,8 +17,8 @@ use gpui::{
 };
 use image::{Frame, RgbaImage};
 use renku_kit::{
-    B_DARKEN_2_TINT, ControlLookMetrics, HaikuTheme, IconCache, ScrollBarState, renku_badge,
-    renku_group_frame, renku_separator, tint_color,
+    AaCanvas, B_DARKEN_2_TINT, ControlLookMetrics, HaikuTheme, IconCache, ScrollBarState,
+    aa_cache_key, cached_aa_image, renku_badge, renku_group_frame, renku_separator, tint_color,
 };
 use smallvec::smallvec;
 use std::path::Path;
@@ -92,6 +92,84 @@ pub fn readable_doc_accent(theme: &HaikuTheme) -> u32 {
         color = candidate;
     }
     target
+}
+
+/// Computes the HiDPI font scale (`>= 1.0`) from a cached `HaikuTheme`.
+pub fn theme_font_scale(theme: &HaikuTheme) -> f32 {
+    if theme.plain_font_size.is_finite() {
+        (theme.plain_font_size / 12.0).max(1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Computes `(box_px, radius_px)` for vector Markdown task-list checkboxes
+/// scaled cleanly across 1x (12pt), 1.5x (18pt), and 2x (24pt) HiDPI densities.
+pub fn task_checkbox_metrics(font_scale: f32) -> (f32, f32) {
+    let scale = if font_scale.is_finite() {
+        font_scale.max(1.0)
+    } else {
+        1.0
+    };
+    let box_px = (14.0 * scale).round();
+    let radius_px = (3.5 * scale).round().max(3.0);
+    (box_px, radius_px)
+}
+
+/// Builds an antialiased 24×24 vector checkmark glyph on a transparent `AaCanvas`
+/// (zero dependency on Noto Sans missing Unicode ballot-box glyphs).
+pub fn build_task_checkmark_canvas(color: u32) -> AaCanvas {
+    let mut c = AaCanvas::new(24, 24, 0x000000, 0);
+    c.stroke_line(5.0, 12.5, 10.0, 17.5, 2.8, color);
+    c.stroke_line(10.0, 17.5, 19.0, 7.0, 2.8, color);
+    c
+}
+
+/// Cached antialiased vector checkmark icon for checked Markdown task items.
+pub fn cached_task_checkmark_icon(color: u32) -> Arc<RenderImage> {
+    let key = aa_cache_key(0x514c_0010, &(24u32, color));
+    cached_aa_image(key, || build_task_checkmark_canvas(color))
+}
+
+/// Renders a crisp vector Markdown task-list checkbox (rounded square border,
+/// accent fill + antialiased `AaCanvas` checkmark when checked, clean empty box
+/// when unchecked), scaled by `font_scale`.
+pub fn render_task_checkbox(theme: &HaikuTheme, checked: bool) -> gpui::Div {
+    let scale = theme_font_scale(theme);
+    let (box_px, radius_px) = task_checkbox_metrics(scale);
+    let mt_px = (2.0 * scale).round();
+    let accent = readable_doc_accent(theme);
+    let unchecked_bg = if theme.is_dark() { 0x262a32 } else { 0xffffff };
+    let unchecked_border = blend_rgb(accent, theme.doc_bg, 0.25);
+
+    let mut box_el = div()
+        .mt(px(mt_px))
+        .w(px(box_px))
+        .h(px(box_px))
+        .flex_shrink_0()
+        .rounded(px(radius_px))
+        .border_1()
+        .border_color(rgb(if checked { accent } else { unchecked_border }))
+        .bg(rgb(if checked { accent } else { unchecked_bg }))
+        .flex()
+        .items_center()
+        .justify_center();
+
+    if checked {
+        let check_fg = if renku_kit::wcag_contrast_ratio(0xffffff, accent) >= 3.0 {
+            0xffffff
+        } else {
+            0x111111
+        };
+        let icon_px = (box_px - 3.0 * scale).max(9.0).round();
+        box_el = box_el.child(
+            img(cached_task_checkmark_icon(check_fg))
+                .w(px(icon_px))
+                .h(px(icon_px)),
+        );
+    }
+
+    box_el
 }
 
 pub fn render_icon_slot(
@@ -508,25 +586,36 @@ pub fn render_markdown_document(
                 marker,
                 runs,
             } => {
-                let indent = 4.0 + f32::from(*depth) * 16.0;
+                let scale = theme_font_scale(theme);
+                let indent = (4.0 + f32::from(*depth) * 16.0) * scale;
+                let gap = (8.0 * scale).round();
+                let marker_el = match marker {
+                    ListMarker::Task { checked } => render_task_checkbox(theme, *checked),
+                    ListMarker::Bullet => div()
+                        .flex_shrink_0()
+                        .min_w(px((14.0 * scale).round()))
+                        .text_size(px(m.plain_font + 0.5))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(accent))
+                        .child("•"),
+                    ListMarker::Ordered(num) => div()
+                        .flex_shrink_0()
+                        .min_w(px((14.0 * scale).round()))
+                        .text_size(px(m.plain_font + 0.5))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(rgb(accent))
+                        .child(format!("{num}.")),
+                };
                 col = col.child(
                     div()
                         .w_full()
                         .flex_shrink_0()
-                        .pl(px(indent))
+                        .pl(px(indent.round()))
                         .flex()
                         .flex_row()
                         .items_start()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .min_w(px(14.0))
-                                .text_size(px(m.plain_font + 0.5))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(rgb(accent))
-                                .child(marker.clone()),
-                        )
+                        .gap(px(gap))
+                        .child(marker_el)
                         .child(div().flex_1().child(render_inline_runs(
                             theme,
                             runs,
@@ -1738,5 +1827,35 @@ mod tests {
         // Distinct presets must not collapse to one hardcoded blue.
         assert_ne!(dark_colors[0], dark_colors[2]);
         assert_ne!(dark_colors[0], dark_colors[4]);
+    }
+
+    #[test]
+    fn vector_task_checkbox_renders_crisp_checkmark_and_scales_across_hidpi() {
+        let canvas = build_task_checkmark_canvas(0xffffff);
+        // Corners remain transparent; stroke path has opaque white ink.
+        assert_eq!(canvas.pixel(0, 0)[3], 0);
+        assert_eq!(canvas.pixel(23, 23)[3], 0);
+        assert!(
+            canvas.pixel(10, 17)[3] > 200,
+            "checkmark vertex pixel must have crisp ink alpha"
+        );
+        assert!(
+            canvas.pixel(15, 11)[3] > 180,
+            "checkmark ascending leg pixel must have crisp ink alpha"
+        );
+
+        assert_eq!(task_checkbox_metrics(1.0), (14.0, 4.0));
+        assert_eq!(task_checkbox_metrics(1.5), (21.0, 5.0));
+        assert_eq!(task_checkbox_metrics(2.0), (28.0, 7.0));
+        assert_eq!(task_checkbox_metrics(f32::NAN), (14.0, 4.0));
+        assert_eq!(task_checkbox_metrics(0.5), (14.0, 4.0));
+
+        // Verify both checked and unchecked task items construct cleanly in Light & Dark themes.
+        for base in [HaikuTheme::light(), HaikuTheme::dark()] {
+            let mut themed = base;
+            themed.plain_font_size = 18.0;
+            let _checked = render_task_checkbox(&themed, true);
+            let _unchecked = render_task_checkbox(&themed, false);
+        }
     }
 }

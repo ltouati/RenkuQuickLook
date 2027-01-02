@@ -72,3 +72,8 @@ Title	QuickLook	Metadata label for media title	タイトル
 Year	QuickLook	Metadata label for release year	年
 Package	QuickLook	Metadata label for system package	パッケージ
 Package File	QuickLook	Metadata label for system package file	パッケージファイル
+Quick Look	QuickLook	Fallback window title when no filename is available	クイックルック
+Left/Right	QuickLook	Status bar keycap for Left/Right arrow keys	左右
+Up/Down	QuickLook	Status bar keycap for Up/Down arrow keys	上下
+Space	QuickLook	Status bar keycap for Space bar	スペース
+{n} ch	QuickLook	Multi-channel audio suffix with {n} channel count	{n} チャンネル

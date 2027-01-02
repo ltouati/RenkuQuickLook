@@ -10,6 +10,7 @@ use gpui::{
     div, img, px, rgb,
 };
 use renku_kit::{AaCanvas, HaikuTheme, aa_cache_key, cached_aa_image};
+pub use renku_quicklook::embed::theme_font_scale;
 use renku_quicklook::media::{
     MediaControlsState, format_media_timestamp, format_short_duration,
 };
@@ -26,7 +27,6 @@ pub const AUDIO_STAGE_BG: u32 = 0x24262b;
 pub const VIDEO_STAGE_BG: u32 = 0x0b0c0f;
 pub const ARTWORK_CARD_BG: u32 = 0xf0f0f2;
 
-pub const VOLUME_CAPSULE_W: f32 = 176.0;
 pub const VOLUME_CAPSULE_H: f32 = 36.0;
 pub const VOLUME_TRACK_W: f32 = 108.0;
 pub const VOLUME_RIGHT_MARGIN: f32 = 16.0;
@@ -40,54 +40,100 @@ pub const TRANSPORT_BORDER: f32 = 1.0;
 pub const TRANSPORT_GAP: f32 = 10.0;
 pub const TRANSPORT_BTN_W: f32 = 28.0;
 pub const TRANSPORT_TIME_BASE_W: f32 = 46.0;
-pub const TRANSPORT_SPEED_BASE_W: f32 = 36.0;
+pub const TRANSPORT_SPEED_BASE_W: f32 = 40.0;
+
+/// Single-source-of-truth volume capsule geometry scaled by `font_scale` and
+/// shared by `render_volume_capsule` layout and `volume_track_bounds` hit-testing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VolumeCapsuleMetrics {
+    pub font_scale: f32,
+    pub capsule_w: f32,
+    pub capsule_h: f32,
+    pub track_w: f32,
+    pub pad_left: f32,
+    pub gap: f32,
+    pub speaker_btn_size: f32,
+    pub speaker_icon_size: f32,
+    pub knob_d: f32,
+}
+
+/// Computes exact scaled dimensions for the top-right volume capsule.
+pub fn volume_capsule_metrics(font_scale: f32) -> VolumeCapsuleMetrics {
+    let scale = if font_scale.is_finite() {
+        font_scale.max(1.0)
+    } else {
+        1.0
+    };
+    let pad_left = (VOLUME_PAD_LEFT * scale).round();
+    let track_w = (VOLUME_TRACK_W * scale).round();
+    let gap = (10.0 * scale).round();
+    let speaker_btn_size = (24.0 * scale).round();
+    let speaker_icon_size = (20.0 * scale).round();
+    let capsule_h = (VOLUME_CAPSULE_H * scale).round();
+    let capsule_w =
+        (VOLUME_BORDER * 2.0 + pad_left * 2.0 + track_w + gap + speaker_btn_size).round();
+    let knob_d = (14.0 * scale).round();
+    VolumeCapsuleMetrics {
+        font_scale: scale,
+        capsule_w,
+        capsule_h,
+        track_w,
+        pad_left,
+        gap,
+        speaker_btn_size,
+        speaker_icon_size,
+        knob_d,
+    }
+}
 
 /// Single-source-of-truth transport capsule cluster metrics shared by both
 /// `render_transport_capsule` layout and `timeline_track_bounds` hit-testing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TransportLayoutMetrics {
     pub font_scale: f32,
+    pub transport_h: f32,
+    pub btn_w: f32,
     pub time_w: f32,
     pub speed_w: f32,
+    pub speed_h: f32,
     pub left_cluster_w: f32,
     pub right_cluster_w: f32,
 }
 
-/// Computes the HiDPI font scale (`>= 1.0`) from a cached `HaikuTheme`.
-pub fn theme_font_scale(theme: &HaikuTheme) -> f32 {
-    if theme.plain_font_size.is_finite() {
-        (theme.plain_font_size / 12.0).max(1.0)
-    } else {
-        1.0
-    }
-}
-
-/// Computes exact scaled cluster widths for the media transport bar.
+/// Computes exact scaled cluster dimensions for the media transport bar so
+/// buttons and the `2.0×` speed badge never clip inside the capsule at 1x–2x.
 pub fn transport_layout_metrics(font_scale: f32) -> TransportLayoutMetrics {
     let scale = if font_scale.is_finite() {
         font_scale.max(1.0)
     } else {
         1.0
     };
+    let transport_h = (TRANSPORT_H * scale).round();
+    let btn_w = (TRANSPORT_BTN_W * scale).round();
     let time_w = (TRANSPORT_TIME_BASE_W * scale).round();
     let speed_w = (TRANSPORT_SPEED_BASE_W * scale).round();
+    let speed_h = (24.0 * scale).round();
     // Left of scrubber: [-15s] gap [Play] gap [+15s] gap [elapsed] gap
-    let left_cluster_w = 3.0 * TRANSPORT_BTN_W + 4.0 * TRANSPORT_GAP + time_w;
+    let left_cluster_w = 3.0 * btn_w + 4.0 * TRANSPORT_GAP + time_w;
     // Right of scrubber: gap [duration] gap [speed]
     let right_cluster_w = 2.0 * TRANSPORT_GAP + time_w + speed_w;
     TransportLayoutMetrics {
         font_scale: scale,
+        transport_h,
+        btn_w,
         time_w,
         speed_w,
+        speed_h,
         left_cluster_w,
         right_cluster_w,
     }
 }
 
 /// Exact window-space `(left_x, width)` of the top-right volume slider track.
-pub fn volume_track_bounds(stage_left: f32, stage_w: f32) -> (f32, f32) {
-    let pill_left = stage_left + stage_w - VOLUME_RIGHT_MARGIN - VOLUME_CAPSULE_W;
-    (pill_left + VOLUME_BORDER + VOLUME_PAD_LEFT, VOLUME_TRACK_W)
+pub fn volume_track_bounds(stage_left: f32, stage_w: f32, font_scale: f32) -> (f32, f32) {
+    let vm = volume_capsule_metrics(font_scale);
+    let pill_left = stage_left + stage_w - VOLUME_RIGHT_MARGIN - vm.capsule_w;
+    (pill_left + VOLUME_BORDER + vm.pad_left, vm.track_w)
 }
 
 /// Exact window-space `(left_x, width)` of the bottom transport scrubber track.
@@ -238,6 +284,7 @@ pub fn cached_speed_gauge_icon() -> Arc<RenderImage> {
 
 /// Renders the shared floating top-right Volume Capsule (slider + speaker mute button).
 pub fn render_volume_capsule<FCapsule, FVol, FMute>(
+    theme: &HaikuTheme,
     controls: &MediaControlsState,
     on_capsule_down: FCapsule,
     on_volume_down: FVol,
@@ -248,48 +295,51 @@ where
     FVol: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     FMute: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 {
+    let vm = volume_capsule_metrics(theme_font_scale(theme));
+    let scale = vm.font_scale;
     let vol = controls.effective_volume();
-    let fill_w = (VOLUME_TRACK_W * vol).clamp(0.0, VOLUME_TRACK_W);
-    let knob_d = 14.0f32;
-    let knob_left = (fill_w - knob_d * 0.5).clamp(0.0, VOLUME_TRACK_W - knob_d);
+    let fill_w = (vm.track_w * vol).clamp(0.0, vm.track_w);
+    let knob_d = vm.knob_d;
+    let knob_left = (fill_w - knob_d * 0.5).clamp(0.0, vm.track_w - knob_d);
+    let bar_h = (4.5 * scale).round();
     let speaker = cached_speaker_icon(controls.muted || vol <= 0.005);
 
     div()
-        .w(px(VOLUME_CAPSULE_W))
-        .h(px(VOLUME_CAPSULE_H))
-        .rounded(px(18.0))
+        .w(px(vm.capsule_w))
+        .h(px(vm.capsule_h))
+        .rounded(px((vm.capsule_h * 0.5).round()))
         .bg(rgb(CAPSULE_BG))
         .border_1()
         .border_color(rgb(CAPSULE_BORDER))
-        .px(px(VOLUME_PAD_LEFT))
+        .px(px(vm.pad_left))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(10.0))
+        .gap(px(vm.gap))
         // Stop clicks from bubbling into the video canvas play/pause click handler
         // while allowing the caller to dismiss any open toolbar popover.
         .on_mouse_down(MouseButton::Left, on_capsule_down)
         .child(
             div()
-                .w(px(VOLUME_TRACK_W))
-                .h(px(24.0))
+                .w(px(vm.track_w))
+                .h(px(vm.speaker_btn_size))
                 .relative()
                 .flex()
                 .items_center()
                 .on_mouse_down(MouseButton::Left, on_volume_down)
                 .child(
                     div()
-                        .w(px(VOLUME_TRACK_W))
-                        .h(px(4.5))
-                        .rounded(px(2.25))
+                        .w(px(vm.track_w))
+                        .h(px(bar_h))
+                        .rounded(px(bar_h * 0.5))
                         .bg(rgb(TRACK_BG))
                         .overflow_hidden()
                         .child(
                             div()
                                 .w(px(fill_w))
                                 .h_full()
-                                .rounded(px(2.25))
+                                .rounded(px(bar_h * 0.5))
                                 .bg(rgb(TRACK_FILL)),
                         ),
                 )
@@ -297,7 +347,7 @@ where
                     div()
                         .absolute()
                         .left(px(knob_left))
-                        .top(px((24.0 - knob_d) * 0.5))
+                        .top(px((vm.speaker_btn_size - knob_d) * 0.5))
                         .w(px(knob_d))
                         .h(px(knob_d))
                         .rounded(px(knob_d * 0.5))
@@ -308,13 +358,17 @@ where
         )
         .child(
             div()
-                .w(px(24.0))
-                .h(px(24.0))
+                .w(px(vm.speaker_btn_size))
+                .h(px(vm.speaker_btn_size))
                 .flex()
                 .items_center()
                 .justify_center()
                 .on_mouse_down(MouseButton::Left, on_mute_click)
-                .child(img(speaker).w(px(20.0)).h(px(20.0))),
+                .child(
+                    img(speaker)
+                        .w(px(vm.speaker_icon_size))
+                        .h(px(vm.speaker_icon_size)),
+                ),
         )
 }
 
@@ -339,11 +393,17 @@ where
     FScrub: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     FSpeed: Fn(&MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 {
+    let layout = transport_layout_metrics(theme_font_scale(theme));
+    let font_scale = layout.font_scale;
     let frac = controls.progress_fraction();
     let track_w = track_width.max(40.0);
     let fill_w = (track_w * frac).clamp(0.0, track_w);
-    let knob_d = 14.0f32;
+    let knob_d = (14.0 * font_scale).round();
     let knob_left = (fill_w - knob_d * 0.5).clamp(0.0, track_w - knob_d);
+    let bar_h = (5.0 * font_scale).round();
+    let skip_icon_px = (26.0 * font_scale).round();
+    let play_icon_px = (20.0 * font_scale).round();
+    let speed_icon_px = (21.0 * font_scale).round();
 
     let play_img = if controls.playing {
         cached_pause_icon()
@@ -353,30 +413,33 @@ where
     let back_img = cached_skip_arrow_icon(false);
     let fwd_img = cached_skip_arrow_icon(true);
 
-    let layout = transport_layout_metrics(theme_font_scale(theme));
-    let font_scale = layout.font_scale;
     let speed_el = if controls.is_default_speed() {
         div()
             .w(px(layout.speed_w))
-            .h(px(28.0))
+            .h(px(layout.btn_w))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
             .on_mouse_down(MouseButton::Left, on_cycle_speed)
-            .child(img(cached_speed_gauge_icon()).w(px(21.0)).h(px(21.0)))
+            .child(
+                img(cached_speed_gauge_icon())
+                    .w(px(speed_icon_px))
+                    .h(px(speed_icon_px)),
+            )
     } else {
         div()
             .w(px(layout.speed_w))
-            .h(px((24.0 * font_scale).round()))
+            .h(px(layout.speed_h))
             .flex_shrink_0()
-            .rounded(px(12.0))
+            .rounded(px((layout.speed_h * 0.5).round()))
             .bg(rgb(0x4c515d))
             .border_1()
             .border_color(rgb(0x767c8a))
             .flex()
             .items_center()
             .justify_center()
+            .whitespace_nowrap()
             .text_size(px((10.5 * font_scale).round()))
             .font_weight(gpui::FontWeight::BOLD)
             .text_color(rgb(TEXT_PRIMARY))
@@ -386,8 +449,8 @@ where
 
     div()
         .w_full()
-        .h(px(TRANSPORT_H))
-        .rounded(px(24.0))
+        .h(px(layout.transport_h))
+        .rounded(px((layout.transport_h * 0.5).round()))
         .bg(rgb(CAPSULE_BG))
         .border_1()
         .border_color(rgb(CAPSULE_BORDER))
@@ -402,24 +465,24 @@ where
         // -15s button
         .child(
             div()
-                .w(px(TRANSPORT_BTN_W))
-                .h(px(28.0))
+                .w(px(layout.btn_w))
+                .h(px(layout.btn_w))
                 .flex_shrink_0()
                 .relative()
                 .flex()
                 .items_center()
                 .justify_center()
                 .on_mouse_down(MouseButton::Left, on_skip_back)
-                .child(img(back_img).w(px(26.0)).h(px(26.0)))
+                .child(img(back_img).w(px(skip_icon_px)).h(px(skip_icon_px)))
                 .child(
                     div()
                         .absolute()
                         .inset_0()
-                        .pt(px(2.0))
+                        .pt(px((2.0 * font_scale).round()))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(8.5))
+                        .text_size(px((8.5 * font_scale).round()))
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(rgb(TEXT_PRIMARY))
                         .child("15"),
@@ -428,36 +491,36 @@ where
         // Play / Pause button
         .child(
             div()
-                .w(px(TRANSPORT_BTN_W))
-                .h(px(28.0))
+                .w(px(layout.btn_w))
+                .h(px(layout.btn_w))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
                 .on_mouse_down(MouseButton::Left, on_toggle_play)
-                .child(img(play_img).w(px(20.0)).h(px(20.0))),
+                .child(img(play_img).w(px(play_icon_px)).h(px(play_icon_px))),
         )
         // +15s button
         .child(
             div()
-                .w(px(TRANSPORT_BTN_W))
-                .h(px(28.0))
+                .w(px(layout.btn_w))
+                .h(px(layout.btn_w))
                 .flex_shrink_0()
                 .relative()
                 .flex()
                 .items_center()
                 .justify_center()
                 .on_mouse_down(MouseButton::Left, on_skip_fwd)
-                .child(img(fwd_img).w(px(26.0)).h(px(26.0)))
+                .child(img(fwd_img).w(px(skip_icon_px)).h(px(skip_icon_px)))
                 .child(
                     div()
                         .absolute()
                         .inset_0()
-                        .pt(px(2.0))
+                        .pt(px((2.0 * font_scale).round()))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(8.5))
+                        .text_size(px((8.5 * font_scale).round()))
                         .font_weight(gpui::FontWeight::BOLD)
                         .text_color(rgb(TEXT_PRIMARY))
                         .child("15"),
@@ -478,7 +541,7 @@ where
         .child(
             div()
                 .w(px(track_w))
-                .h(px(28.0))
+                .h(px(layout.btn_w))
                 .flex_shrink_0()
                 .relative()
                 .flex()
@@ -487,15 +550,15 @@ where
                 .child(
                     div()
                         .w(px(track_w))
-                        .h(px(5.0))
-                        .rounded(px(2.5))
+                        .h(px(bar_h))
+                        .rounded(px(bar_h * 0.5))
                         .bg(rgb(TRACK_BG))
                         .overflow_hidden()
                         .child(
                             div()
                                 .w(px(fill_w))
                                 .h_full()
-                                .rounded(px(2.5))
+                                .rounded(px(bar_h * 0.5))
                                 .bg(rgb(TRACK_FILL)),
                         ),
                 )
@@ -503,7 +566,7 @@ where
                     div()
                         .absolute()
                         .left(px(knob_left))
-                        .top(px((28.0 - knob_d) * 0.5))
+                        .top(px((layout.btn_w - knob_d) * 0.5))
                         .w(px(knob_d))
                         .h(px(knob_d))
                         .rounded(px(knob_d * 0.5))
@@ -745,14 +808,32 @@ mod tests {
         let pill_w = stage_w - TRANSPORT_SIDE_MARGIN * 2.0;
         let inset = TRANSPORT_BORDER + TRANSPORT_PAD_X;
 
-        for &(scale, expected_left_cluster, expected_right_cluster) in &[
-            (1.0f32, 170.0f32, 102.0f32),
-            (1.5, 193.0, 143.0),
-            (2.0, 216.0, 184.0),
-        ] {
+        for &(scale, expected_h, expected_btn_w, expected_left_cluster, expected_right_cluster) in
+            &[
+                (1.0f32, 48.0f32, 28.0f32, 170.0f32, 106.0f32),
+                (1.5, 72.0, 42.0, 235.0, 149.0),
+                (2.0, 96.0, 56.0, 300.0, 192.0),
+            ]
+        {
             let m = transport_layout_metrics(scale);
+            assert_eq!(m.transport_h, expected_h);
+            assert_eq!(m.btn_w, expected_btn_w);
             assert_eq!(m.left_cluster_w, expected_left_cluster);
             assert_eq!(m.right_cluster_w, expected_right_cluster);
+            // Both transport buttons and the 2.0× speed badge fit comfortably inside the capsule.
+            let inner_h = m.transport_h - TRANSPORT_BORDER * 2.0;
+            assert!(
+                m.speed_h + 16.0 <= inner_h,
+                "speed badge {}px must not clip inside transport inner height {}px at {scale}x",
+                m.speed_h,
+                inner_h
+            );
+            assert!(
+                m.btn_w + 16.0 <= inner_h,
+                "transport button {}px must fit inside transport inner height {}px at {scale}x",
+                m.btn_w,
+                inner_h
+            );
 
             let (left, width) = timeline_track_bounds(stage_left, stage_w, scale);
             assert_eq!(left, pill_left + inset + expected_left_cluster);
@@ -763,6 +844,14 @@ mod tests {
             // Total occupied width inside pill matches pill_w exactly with zero drift.
             let total = inset + m.left_cluster_w + width + m.right_cluster_w + inset;
             assert!((total - pill_w).abs() < 1e-4);
+
+            // Volume capsule scales proportionally and track bounds stay inside the capsule.
+            let vm = volume_capsule_metrics(scale);
+            let (v_left, v_w) = volume_track_bounds(stage_left, stage_w, scale);
+            assert_eq!(v_w, vm.track_w);
+            let v_pill_left = stage_left + stage_w - VOLUME_RIGHT_MARGIN - vm.capsule_w;
+            assert_eq!(v_left, v_pill_left + VOLUME_BORDER + vm.pad_left);
+            assert!(vm.speaker_btn_size < vm.capsule_h - VOLUME_BORDER * 2.0);
         }
 
         // Non-finite or sub-1.0 font scales clamp safely to 1.0x.
@@ -773,6 +862,10 @@ mod tests {
         assert_eq!(
             timeline_track_bounds(stage_left, stage_w, f32::NAN),
             timeline_track_bounds(stage_left, stage_w, 1.0)
+        );
+        assert_eq!(
+            volume_track_bounds(stage_left, stage_w, f32::NAN),
+            volume_track_bounds(stage_left, stage_w, 1.0)
         );
     }
 
