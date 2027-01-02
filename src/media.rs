@@ -5,8 +5,12 @@
 //! audio & video playback controller, timestamp formatting, playback controls
 //! state machine, and pure-Rust embedded cover-art extractor (ID3v2 / FLAC).
 
-use crate::bridge::{DecodedImage, rgba_to_bgra_in_place};
+use crate::bridge::DecodedImage;
 use image::{ImageReader, Limits};
+use renku_kit::fast_image::{
+    FastDecodeLimits, FastJpegOutcome, PixelOrder, fit_within_bounds, resize_4ch_bilinear,
+    swap_rb_4ch_in_place, try_decode_jpeg_fit,
+};
 use std::io::{Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
@@ -223,6 +227,33 @@ pub fn extract_embedded_cover_art_from_bytes(data: &[u8]) -> Option<DecodedImage
         return None;
     }
     catch_unwind(AssertUnwindSafe(|| {
+        let fast_limits = FastDecodeLimits {
+            max_width: MAX_COVER_SOURCE_DIM,
+            max_height: MAX_COVER_SOURCE_DIM,
+            max_pixels: MAX_COVER_SOURCE_PIXELS,
+            max_alloc_bytes: MAX_COVER_DECODE_ALLOC_BYTES,
+        };
+        match try_decode_jpeg_fit(
+            raw_img,
+            MAX_COVER_ART_DIM,
+            MAX_COVER_ART_DIM,
+            PixelOrder::Bgra,
+            fast_limits,
+        ) {
+            FastJpegOutcome::Decoded(fast) => {
+                return Some(DecodedImage {
+                    width: fast.width,
+                    height: fast.height,
+                    bgra: fast.pixels,
+                    translator_name: "Embedded Artwork".to_string(),
+                });
+            }
+            FastJpegOutcome::RejectedLimit => return None,
+            FastJpegOutcome::NotJpeg
+            | FastJpegOutcome::UnsupportedVariant
+            | FastJpegOutcome::DecodeError => {}
+        }
+
         let mut limits = Limits::default();
         limits.max_image_width = Some(MAX_COVER_SOURCE_DIM);
         limits.max_image_height = Some(MAX_COVER_SOURCE_DIM);
@@ -250,22 +281,36 @@ pub fn extract_embedded_cover_art_from_bytes(data: &[u8]) -> Option<DecodedImage
         limits2.max_alloc = Some(MAX_COVER_DECODE_ALLOC_BYTES);
         reader.limits(limits2);
         let dyn_img = reader.decode().ok()?;
-        let resized =
-            if dyn_img.width() > MAX_COVER_ART_DIM || dyn_img.height() > MAX_COVER_ART_DIM {
-                dyn_img.thumbnail(MAX_COVER_ART_DIM, MAX_COVER_ART_DIM)
-            } else {
-                dyn_img
-            };
-        let rgba = resized.into_rgba8();
-        let (width, height) = rgba.dimensions();
-        if width == 0 || height == 0 {
+        let (rw, rh) = (dyn_img.width(), dyn_img.height());
+        if rw == 0 || rh == 0 {
             return None;
         }
-        let mut bgra = rgba.into_raw();
-        rgba_to_bgra_in_place(&mut bgra);
+        let (width, height) = fit_within_bounds(rw, rh, MAX_COVER_ART_DIM, MAX_COVER_ART_DIM);
+        let full_rgba_bytes = u64::from(rw).checked_mul(u64::from(rh))?.checked_mul(4)?;
+        let (out_w, out_h, mut bgra) = if !matches!(dyn_img, image::DynamicImage::ImageRgba8(_))
+            && full_rgba_bytes > MAX_COVER_DECODE_ALLOC_BYTES
+            && (width != rw || height != rh)
+        {
+            let resized = dyn_img.thumbnail(MAX_COVER_ART_DIM, MAX_COVER_ART_DIM);
+            let rgba = resized.into_rgba8();
+            let (tw, th) = rgba.dimensions();
+            (tw, th, rgba.into_raw())
+        } else {
+            let rgba = dyn_img.into_rgba8();
+            let buf = if width != rw || height != rh {
+                resize_4ch_bilinear(rgba.as_raw(), rw, rh, width, height, false)?
+            } else {
+                rgba.into_raw()
+            };
+            (width, height, buf)
+        };
+        if out_w == 0 || out_h == 0 {
+            return None;
+        }
+        swap_rb_4ch_in_place(&mut bgra);
         Some(DecodedImage {
-            width,
-            height,
+            width: out_w,
+            height: out_h,
             bgra,
             translator_name: "Embedded Artwork".to_string(),
         })
@@ -915,5 +960,44 @@ mod tests {
         overflow_flac.extend_from_slice(&[0u8; 32]); // picture_type + zero lens + 16B dims
         overflow_flac.extend_from_slice(&0xFFFF_FFFFu32.to_be_bytes()); // pic_len = u32::MAX
         assert!(extract_flac_picture(&overflow_flac).is_none());
+
+        // Large embedded JPEG cover art decodes via fast DCT-scaled BGRA path.
+        let mut jpg_bytes = Vec::new();
+        {
+            let img = image::RgbImage::from_pixel(1024, 512, image::Rgb([220, 100, 40]));
+            image::DynamicImage::ImageRgb8(img)
+                .write_to(&mut std::io::Cursor::new(&mut jpg_bytes), image::ImageFormat::Jpeg)
+                .unwrap();
+        }
+        let mut jpg_frame = Vec::new();
+        jpg_frame.push(0x00);
+        jpg_frame.extend_from_slice(b"image/jpeg\0");
+        jpg_frame.push(0x03);
+        jpg_frame.push(0x00);
+        jpg_frame.extend_from_slice(&jpg_bytes);
+        let jf_size = (jpg_frame.len() as u32).to_be_bytes();
+        let jtag_len = 10 + jpg_frame.len();
+        let jsync = [
+            ((jtag_len >> 21) & 0x7F) as u8,
+            ((jtag_len >> 14) & 0x7F) as u8,
+            ((jtag_len >> 7) & 0x7F) as u8,
+            (jtag_len & 0x7F) as u8,
+        ];
+        let mut mp3_jpg = Vec::new();
+        mp3_jpg.extend_from_slice(b"ID3");
+        mp3_jpg.extend_from_slice(&[3, 0, 0]);
+        mp3_jpg.extend_from_slice(&jsync);
+        mp3_jpg.extend_from_slice(b"APIC");
+        mp3_jpg.extend_from_slice(&jf_size);
+        mp3_jpg.extend_from_slice(&[0, 0]);
+        mp3_jpg.extend_from_slice(&jpg_frame);
+
+        let jcover = extract_embedded_cover_art_from_bytes(&mp3_jpg)
+            .expect("valid ID3v2 APIC JPEG must decode");
+        assert_eq!((jcover.width, jcover.height), (MAX_COVER_ART_DIM, 256));
+        assert!((jcover.bgra[0] as i16 - 40).abs() <= 6);
+        assert!((jcover.bgra[1] as i16 - 100).abs() <= 6);
+        assert!((jcover.bgra[2] as i16 - 220).abs() <= 6);
+        assert_eq!(jcover.bgra[3], 255);
     }
 }

@@ -11,7 +11,7 @@
 use crate::animated;
 use crate::bridge::{
     self, DecodedImage, MAX_PREVIEW_IMAGE_DIM, open_regular_file_nonblocking,
-    read_regular_file_bounded, rgba_to_bgra_in_place,
+    read_regular_file_bounded,
 };
 use crate::font_preview;
 use crate::format::{format_iec_bytes, format_modified_utc};
@@ -23,6 +23,10 @@ use crate::svg::{self, MAX_SVG_RENDER_DIM};
 use crate::syntax::{HighlightSpan, highlight_document_cancellable, is_known_code_file};
 use crate::table;
 use image::{ImageReader, Limits};
+use renku_kit::fast_image::{
+    FastDecodeLimits, FastJpegOutcome, PixelOrder, fit_within_bounds, resize_4ch_bilinear,
+    swap_rb_4ch_in_place, try_decode_jpeg_fit,
+};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -515,9 +519,42 @@ impl ImageProvider {
             )
     }
 
+    fn is_jpeg_candidate(meta: &FileSummary) -> bool {
+        matches!(meta.ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif")
+            || meta.mime_type == "image/jpeg"
+    }
+
     fn is_heic_candidate(meta: &FileSummary) -> bool {
         matches!(meta.ext.as_str(), "heic" | "heif" | "hif")
             || matches!(meta.mime_type.as_str(), "image/heic" | "image/heif")
+    }
+
+    fn decode_fast_jpeg_outcome(raw: &[u8]) -> FastJpegOutcome {
+        let limits = FastDecodeLimits {
+            max_width: MAX_RUST_IMAGE_SOURCE_DIM,
+            max_height: MAX_RUST_IMAGE_SOURCE_DIM,
+            max_pixels: MAX_RUST_IMAGE_SOURCE_PIXELS,
+            max_alloc_bytes: MAX_RUST_IMAGE_ALLOC_BYTES,
+        };
+        try_decode_jpeg_fit(
+            raw,
+            MAX_PREVIEW_IMAGE_DIM,
+            MAX_PREVIEW_IMAGE_DIM,
+            PixelOrder::Bgra,
+            limits,
+        )
+    }
+
+    fn fast_jpeg_to_preview(fast: renku_kit::fast_image::FastDecodedImage) -> (DecodedImage, (u32, u32)) {
+        (
+            DecodedImage {
+                width: fast.width,
+                height: fast.height,
+                bgra: fast.pixels,
+                translator_name: "JPEG".to_string(),
+            },
+            (fast.orig_width, fast.orig_height),
+        )
     }
 
     fn dynamic_image_to_preview(
@@ -528,16 +565,31 @@ impl ImageProvider {
         if orig.0 == 0 || orig.1 == 0 {
             return None;
         }
-        let resized = if orig.0 > MAX_PREVIEW_IMAGE_DIM || orig.1 > MAX_PREVIEW_IMAGE_DIM {
-            img.thumbnail(MAX_PREVIEW_IMAGE_DIM, MAX_PREVIEW_IMAGE_DIM)
+        let (dst_w, dst_h) =
+            fit_within_bounds(orig.0, orig.1, MAX_PREVIEW_IMAGE_DIM, MAX_PREVIEW_IMAGE_DIM);
+        let full_rgba_bytes = u64::from(orig.0).checked_mul(u64::from(orig.1))?.checked_mul(4)?;
+        let (w, h, mut bgra) = if !matches!(img, image::DynamicImage::ImageRgba8(_))
+            && full_rgba_bytes > MAX_RUST_IMAGE_ALLOC_BYTES
+            && (dst_w != orig.0 || dst_h != orig.1)
+        {
+            // Prevent full-res RGBA expansion beyond MAX_RUST_IMAGE_ALLOC_BYTES
+            // on large 1-channel/3-channel images (e.g. Luma8 PNGs).
+            let resized = img.thumbnail(MAX_PREVIEW_IMAGE_DIM, MAX_PREVIEW_IMAGE_DIM);
+            let rgba = resized.into_rgba8();
+            let (rw, rh) = rgba.dimensions();
+            (rw, rh, rgba.into_raw())
         } else {
-            img
+            let rgba = img.into_rgba8();
+            let (sw, sh) = rgba.dimensions();
+            let buf = if dst_w != sw || dst_h != sh {
+                resize_4ch_bilinear(rgba.as_raw(), sw, sh, dst_w, dst_h, false)?
+            } else {
+                rgba.into_raw()
+            };
+            (dst_w, dst_h, buf)
         };
-        let rgba = resized.to_rgba8();
-        let (w, h) = rgba.dimensions();
-        // Convert RGBA -> BGRA for GPUI RenderImage on RenkuOS Blade.
-        let mut bgra = rgba.into_raw();
-        rgba_to_bgra_in_place(&mut bgra);
+        // Convert RGBA -> BGRA for GPUI RenderImage on RenkuOS Blade using SIMD.
+        swap_rb_4ch_in_place(&mut bgra);
         Some((
             DecodedImage {
                 width: w,
@@ -573,13 +625,21 @@ impl ImageProvider {
         .flatten()
     }
 
-    fn decode_rust_fallback(path: &Path, meta: &FileSummary) -> Option<(DecodedImage, (u32, u32))> {
-        if meta.size_bytes == 0 || meta.size_bytes > MAX_IMAGE_FILE_BYTES {
-            return None;
-        }
-        let raw = read_regular_file_bounded(path, MAX_IMAGE_FILE_BYTES)?;
-        let ext_label = meta.ext.to_ascii_uppercase();
+    fn decode_rust_fallback_bytes(
+        raw: &[u8],
+        ext_label: String,
+        try_fast_jpeg: bool,
+    ) -> Option<(DecodedImage, (u32, u32))> {
         catch_unwind(AssertUnwindSafe(move || {
+            if try_fast_jpeg {
+                match Self::decode_fast_jpeg_outcome(raw) {
+                    FastJpegOutcome::Decoded(fast) => return Some(Self::fast_jpeg_to_preview(fast)),
+                    FastJpegOutcome::RejectedLimit => return None,
+                    FastJpegOutcome::NotJpeg
+                    | FastJpegOutcome::UnsupportedVariant
+                    | FastJpegOutcome::DecodeError => {}
+                }
+            }
             let make_limits = || {
                 let mut limits = Limits::default();
                 limits.max_image_width = Some(MAX_RUST_IMAGE_SOURCE_DIM);
@@ -587,7 +647,7 @@ impl ImageProvider {
                 limits.max_alloc = Some(MAX_RUST_IMAGE_ALLOC_BYTES);
                 limits
             };
-            let mut dim_reader = ImageReader::new(Cursor::new(&raw))
+            let mut dim_reader = ImageReader::new(Cursor::new(raw))
                 .with_guessed_format()
                 .ok()?;
             dim_reader.limits(make_limits());
@@ -600,7 +660,7 @@ impl ImageProvider {
             {
                 return None;
             }
-            let mut reader = ImageReader::new(Cursor::new(&raw))
+            let mut reader = ImageReader::new(Cursor::new(raw))
                 .with_guessed_format()
                 .ok()?;
             reader.limits(make_limits());
@@ -609,6 +669,15 @@ impl ImageProvider {
         }))
         .ok()
         .flatten()
+    }
+
+    fn decode_rust_fallback(path: &Path, meta: &FileSummary) -> Option<(DecodedImage, (u32, u32))> {
+        if meta.size_bytes == 0 || meta.size_bytes > MAX_IMAGE_FILE_BYTES {
+            return None;
+        }
+        let raw = read_regular_file_bounded(path, MAX_IMAGE_FILE_BYTES)?;
+        let ext_label = meta.ext.to_ascii_uppercase();
+        Self::decode_rust_fallback_bytes(&raw, ext_label, true)
     }
 }
 
@@ -644,7 +713,49 @@ impl QuickLookProvider for ImageProvider {
         if cancel.load(Ordering::Acquire) {
             return None;
         }
-        let (decoded, orig_dims) = if meta.size_bytes > 0
+        // Fast single-read pure-Rust JPEG path: skips C++ BTranslationRoster on
+        // standard JPEGs, hard-rejects security-limit violations / corrupt JPEGs
+        // (never feeding hostile JPEGs to unbounded C++ translators), and reuses
+        // `raw` directly for unsupported valid variants (zero double disk read).
+        let (decoded, orig_dims) = if Self::is_jpeg_candidate(meta)
+            && meta.size_bytes > 0
+            && meta.size_bytes <= MAX_IMAGE_FILE_BYTES
+        {
+            let raw = read_regular_file_bounded(path, MAX_IMAGE_FILE_BYTES)?;
+            let outcome = catch_unwind(AssertUnwindSafe(|| Self::decode_fast_jpeg_outcome(&raw)))
+                .unwrap_or(FastJpegOutcome::DecodeError);
+            match outcome {
+                FastJpegOutcome::Decoded(fast) => {
+                    let (img, dims) = Self::fast_jpeg_to_preview(fast);
+                    (img, Some(dims))
+                }
+                FastJpegOutcome::RejectedLimit | FastJpegOutcome::DecodeError => return None,
+                FastJpegOutcome::UnsupportedVariant => {
+                    let (fallback, dims) = Self::decode_rust_fallback_bytes(
+                        &raw,
+                        meta.ext.to_ascii_uppercase(),
+                        false,
+                    )?;
+                    (fallback, Some(dims))
+                }
+                FastJpegOutcome::NotJpeg => {
+                    // Misnamed non-JPEG (e.g., PNG saved with .jpg extension).
+                    if let Some(native) =
+                        bridge::decode_via_translation_roster(path, MAX_PREVIEW_IMAGE_DIM)
+                    {
+                        let dims = (native.width, native.height);
+                        (native, Some(dims))
+                    } else {
+                        let (fallback, dims) = Self::decode_rust_fallback_bytes(
+                            &raw,
+                            meta.ext.to_ascii_uppercase(),
+                            false,
+                        )?;
+                        (fallback, Some(dims))
+                    }
+                }
+            }
+        } else if meta.size_bytes > 0
             && meta.size_bytes <= MAX_IMAGE_FILE_BYTES
             && let Some(native) = bridge::decode_via_translation_roster(path, MAX_PREVIEW_IMAGE_DIM)
         {
@@ -1506,6 +1617,37 @@ mod tests {
             .expect("metadata fallback");
         assert!(matches!(doc.body, PreviewBody::Metadata { .. }));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_jpeg_uses_fast_bgra_decode_and_preserves_original_dims() {
+        let dir = std::env::temp_dir().join(format!("renku_ql_jpg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let jpg_path = dir.join("photo.jpg");
+        let img = image::RgbImage::from_pixel(2400, 1200, image::Rgb([220, 100, 40]));
+        img.save(&jpg_path).unwrap();
+
+        let mut engine = QuickLookEngine::default_renku();
+        let cancel = AtomicBool::new(false);
+        let doc = engine.load_preview(&jpg_path, 0, &cancel).expect("jpg preview");
+        match doc.body {
+            PreviewBody::Image {
+                image,
+                original_dims,
+            } => {
+                assert_eq!(original_dims, Some((2400, 1200)));
+                assert_eq!((image.width, image.height), (MAX_PREVIEW_IMAGE_DIM, 512));
+                let px = &image.bgra[0..4];
+                assert!((px[0] as i16 - 40).abs() <= 6, "B wrong: {px:?}");
+                assert!((px[1] as i16 - 100).abs() <= 6, "G wrong: {px:?}");
+                assert!((px[2] as i16 - 220).abs() <= 6, "R wrong: {px:?}");
+                assert_eq!(px[3], 255);
+            }
+            other => panic!("expected Image preview, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
